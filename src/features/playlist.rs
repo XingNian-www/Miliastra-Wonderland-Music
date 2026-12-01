@@ -677,7 +677,7 @@ impl PlaylistApplication {
         } else {
             filtered
         };
-        let index = (seed % pool.len() as u64) as usize;
+        let index = index_below(seed, pool.len());
         Ok(pool.into_iter().nth(index))
     }
 
@@ -1424,7 +1424,35 @@ fn seed_from(now_epoch: i64, owner: &str) -> u64 {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(1099511628211);
     }
-    hash ^ (now_epoch as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    // 必须做一次**雪崩混合**，不能只 XOR 再乘常量。
+    //
+    // 乘常量 `0x9E37...7C15` 是奇数，所以 `epoch * K` 的低位完全由 epoch 的低位决定：
+    // 玩家以固定节奏连点「随机」时（例如间隔恰好 1 秒 = 1000ms = 8×125，低 3 位恒定），
+    // epoch 低位不变 → seed 低位不变 → `seed % n` 对 2 的幂恒等于同一个值。
+    // 实测：pool=2 与 pool=4 时连抽 200 次全部落在同一位（随机形同虚设）；
+    // pool=8、间隔 1s 时恒定命中第 5 位。
+    //
+    // splitmix64 的 finalizer 把高位差异扩散到全部 64 位，低位才具备随机性。
+    mix64(hash ^ (now_epoch as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// splitmix64 finalizer：把输入的每一位扩散到全部 64 位。
+fn mix64(value: u64) -> u64 {
+    let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// 把 64 位随机值均匀映射到 `[0, upper)`。
+///
+/// 直接 `seed % upper` 有两个问题：对 2 的幂只用到低位（见 `seed_from` 的注释），
+/// 且整体存在取模偏差。改用「高位乘法」：`(seed * upper) >> 32` 在 upper 远小于
+/// 2^64 时偏差可忽略，而且依赖的是高位，与低位相关性解耦。
+fn index_below(seed: u64, upper: usize) -> usize {
+    debug_assert!(upper > 0);
+    let upper = upper as u128;
+    (((seed as u128) * upper) >> 64) as usize
 }
 
 #[cfg(test)]
@@ -2313,6 +2341,36 @@ mod tests {
             "不应直接播放，只入队: {:?}",
             port.played
         );
+    }
+
+    /// 固定节奏连点「随机」也必须分散到各个位置。
+    ///
+    /// 回归防护：旧实现 `seed % n` 只取 seed 低位，而 `epoch * 奇数常量` 的低位
+    /// 只由 epoch 低位决定。玩家以整秒节奏连点时低位恒定，于是：
+    /// pool=2、pool=4 连抽 200 次全部落在同一位，随机完全失效。
+    #[test]
+    fn seeded_pick_spreads_over_a_fixed_click_cadence() {
+        for interval in [1000i64, 800, 700, 500] {
+            for pool in [2usize, 3, 4, 5, 8] {
+                let mut counts = std::collections::BTreeMap::new();
+                for step in 0..200i64 {
+                    let seed = seed_from(1_735_689_600_000 + step * interval, "id:uuid-1");
+                    *counts.entry(index_below(seed, pool)).or_insert(0usize) += 1;
+                }
+                // 每个位置都要被抽到；且不能有一个位置占绝对多数。
+                assert_eq!(
+                    counts.len(),
+                    pool,
+                    "间隔 {interval}ms、pool={pool} 时只命中了 {} 个位置：{counts:?}",
+                    counts.len()
+                );
+                let max = counts.values().copied().max().unwrap_or(0);
+                assert!(
+                    max < 200 * 3 / 4,
+                    "间隔 {interval}ms、pool={pool} 时分布严重偏斜：{counts:?}"
+                );
+            }
+        }
     }
 
     #[test]

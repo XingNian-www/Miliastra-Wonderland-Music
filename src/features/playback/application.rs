@@ -558,19 +558,53 @@ impl LyricTracker {
     }
 }
 
+/// 启动时间熵：让每轮会话的洗牌顺序不同。
+///
+/// 只用歌单内容做 seed 会让同一张歌单每次启动播出完全相同的顺序。
+fn entropy_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| {
+            elapsed.as_nanos() as u64 ^ (elapsed.as_secs() << 32) ^ u64::from(std::process::id())
+        })
+        .unwrap_or(0x9E37_79B9_7F4A_7C15)
+}
+
+/// splitmix64 finalizer：把输入的任意一位扩散到全部 64 位。
+fn mix64(value: u64) -> u64 {
+    let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 impl PersonalPlaylistQueue {
+    /// 洗成新的一轮顺序。
+    ///
+    /// 两个必须点：
+    /// 1. **必须用混合后的高位**取模，不能直接用 LCG 状态的低位。
+    ///    LCG 低位周期极短：实测 `state % (i+1)` 时 pool=5 只能排出 15/120 种顺序、
+    ///    pool=3 只有 3/6 种，且某首歌恒定落在末尾（"随机"却总是同样的几首）。
+    /// 2. `cursor` 初值置为 `len()`，让**第一次**取歌就触发洗牌。
+    ///    旧实现 `cursor: 0` + "只有 cursor>=len 才洗"，导致首轮按入库顺序原样播出，
+    ///    玩家听完整张歌单才会看到第一次乱序。
+    fn shuffle_round(&mut self) {
+        self.cursor = 0;
+        for index in (1..self.tracks.len()).rev() {
+            self.shuffle_state = self
+                .shuffle_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let swap =
+                (((mix64(self.shuffle_state) as u128) * ((index + 1) as u128)) >> 64) as usize;
+            self.tracks.swap(index, swap);
+        }
+    }
+
     fn next_track_excluding(&mut self, queued: &HashSet<TrackKey>) -> Option<PlayableTrack> {
         for _ in 0..self.tracks.len() {
             if self.cursor >= self.tracks.len() {
-                self.cursor = 0;
-                for index in (1..self.tracks.len()).rev() {
-                    self.shuffle_state = self
-                        .shuffle_state
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(1442695040888963407);
-                    let swap = (self.shuffle_state as usize) % (index + 1);
-                    self.tracks.swap(index, swap);
-                }
+                self.shuffle_round();
             }
             let track = self.tracks[self.cursor].clone();
             self.cursor += 1;
@@ -641,7 +675,12 @@ impl PlaybackApplication {
         if tracks.is_empty() {
             return Ok(PersonalPlaylistStart::Started(0));
         }
-        let shuffle_state = tracks
+        // 洗牌种子 = 歌单内容指纹 **^ 启动时间熵**。
+        //
+        // 只用内容指纹的话，同一张歌单每次启动都得到完全相同的 seed，
+        // 玩家每次重启听到的顺序一模一样（"随机"实际固定）。混入时间后
+        // 每轮会话顺序不同，同时同一会话内仍可复现（便于排查）。
+        let content_seed = tracks
             .iter()
             .fold(0x9E37_79B9_7F4A_7C15u64, |state, track| {
                 track
@@ -651,6 +690,7 @@ impl PlaybackApplication {
                     .bytes()
                     .fold(state, |hash, byte| hash.rotate_left(5) ^ u64::from(byte))
             });
+        let shuffle_state = mix64(content_seed ^ entropy_seed());
         // 一次加锁完成「判定 + 写入」。
         //
         // 原来是 check-then-act：先读 active 并放锁，再做外部 I/O
@@ -670,9 +710,10 @@ impl PlaybackApplication {
                 .saturating_add(1);
             *guard = Some(PersonalPlaylistQueue {
                 owner: owner.to_owned(),
-                tracks,
-                cursor: 0,
+                // 初值设为 len：第一次取歌就先洗一轮，避免首轮按入库顺序播出。
+                cursor: tracks.len(),
                 shuffle_state,
+                tracks,
                 last_played_key: None,
             });
             generation
@@ -2702,6 +2743,89 @@ mod tests {
             mode.tracks
                 .iter()
                 .any(|track| track.track_ref.key == repeated.track_ref.key)
+        );
+    }
+
+    /// 自动下一曲的洗牌必须真正分散：不能只有几种排列，也不能总是同一首开头。
+    ///
+    /// 回归防护（旧实现三处缺陷）：
+    /// 1. `cursor: 0` 起步 + "只在 cursor>=len 时洗牌" → **首轮完全按入库顺序播出**；
+    /// 2. 用 LCG 低位 `state % (i+1)` 取交换位 → pool=5 只有 15/120 种排列、
+    ///    pool=3 只有 3/6 种，且某首歌恒定落在末尾；
+    /// 3. seed 只由曲目 key 推导 → 同一歌单每次启动顺序完全相同。
+    #[test]
+    fn playlist_shuffle_spreads_first_track_and_permutations() {
+        let make = |n: usize, seed: u64| PersonalPlaylistQueue {
+            owner: "甲".to_string(),
+            tracks: (0..n)
+                .map(|index| test_track(&format!("miliastra://track/qqmusic/{index}"), "T"))
+                .collect(),
+            // 与生产一致：初值 len，第一次取歌就洗牌。
+            cursor: n,
+            shuffle_state: seed,
+            last_played_key: None,
+        };
+
+        for n in [3usize, 4, 5, 6] {
+            let mut firsts = std::collections::BTreeMap::new();
+            let mut orders = std::collections::BTreeSet::new();
+            for round in 0..60u64 {
+                let mut queue = make(n, mix64(round));
+                let mut order = Vec::new();
+                for _ in 0..n {
+                    let track = queue
+                        .next_track_excluding(&HashSet::new())
+                        .expect("每轮应能取满");
+                    order.push(track.track_ref.key.id.clone());
+                }
+                *firsts.entry(order[0].clone()).or_insert(0usize) += 1;
+                orders.insert(order);
+            }
+            assert_eq!(
+                firsts.len(),
+                n,
+                "pool={n} 时只有 {} 种开头，随机范围明显不够",
+                firsts.len()
+            );
+            // 不要求覆盖全部 n!（轮次有限），但必须明显多于"几种固定排列"。
+            assert!(
+                orders.len() >= n,
+                "pool={n} 时 60 轮只出现 {} 种排列",
+                orders.len()
+            );
+        }
+    }
+
+    /// 首轮必须打乱：新建队列的第一次取歌不能等于入库顺序。
+    #[test]
+    fn playlist_first_round_is_shuffled_not_insertion_order() {
+        let n = 12usize;
+        let mut queue = PersonalPlaylistQueue {
+            owner: "甲".to_string(),
+            tracks: (0..n)
+                .map(|index| test_track(&format!("miliastra://track/qqmusic/{index}"), "T"))
+                .collect(),
+            cursor: n,
+            shuffle_state: mix64(7),
+            last_played_key: None,
+        };
+        let played: Vec<String> = (0..n)
+            .map(|_| {
+                queue
+                    .next_track_excluding(&HashSet::new())
+                    .unwrap()
+                    .track_ref
+                    .key
+                    .id
+                    .clone()
+            })
+            .collect();
+        let insertion: Vec<String> = (0..n)
+            .map(|index| format!("miliastra://track/qqmusic/{index}"))
+            .collect();
+        assert_ne!(
+            played, insertion,
+            "首轮播出顺序与入库顺序完全一致，说明第一次取歌没有洗牌"
         );
     }
 

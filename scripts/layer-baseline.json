@@ -2368,7 +2368,7 @@
       "pub_items": 26
     },
     "src/features/playlist.rs": {
-      "lines": 2570,
+      "lines": 2628,
       "pub_items": 34
     },
     "src/features/startup.rs": {
@@ -2476,7 +2476,7 @@
       "pub_items": 11
     },
     "src/features/playback/application.rs": {
-      "lines": 5033,
+      "lines": 5157,
       "pub_items": 39
     },
     "src/features/playback/controller.rs": {

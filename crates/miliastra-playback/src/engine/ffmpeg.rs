@@ -26,13 +26,10 @@ const MAX_CONSECUTIVE_INVALID_PACKETS: usize = 16;
 /// `task.await` 上无限等待——否则一次卡死会让后续 Start/Seek 永久排队。
 const WORKER_RETIRE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// 输出设备丢失后，「设备不可用」失败快照必须保持可见的最短窗口。
-///
-/// 上层控制器按 `timing.playback.status_poll_ms`（默认 1000ms）轮询快照，而
-/// `watch` 只保留**最新**值：重建成功后立刻发布 `Idle`，失败信号就几乎不可能
-/// 被采样到，「设备不可用 → 暂停自动出队」的分支与日志永远不可达。窗口取默认
-/// 轮询间隔的 2 倍，保证至少一次观测能读到 `Failed(EngineExited)`。
-const OUTPUT_RECOVERY_HOLD: Duration = Duration::from_secs(2);
+const INITIAL_OUTPUT_GENERATION: u64 = 1;
+/// WASAPI may report startup failure asynchronously after `play()` accepts the command.
+/// Do not spin rebuilding a default device that immediately fails on every open.
+const OUTPUT_REBUILD_SETTLE: Duration = Duration::from_secs(2);
 
 static FFMPEG_INITIALIZED: OnceLock<Result<(), ()>> = OnceLock::new();
 
@@ -177,6 +174,9 @@ struct ActivePlayback {
     stream: StreamSource,
     end_behavior: EndBehavior,
     paused: bool,
+    /// 首帧尚未提交时的显式定位目标，不把它当作已播放的位置对外发布。
+    startup_seek_seconds: Option<f64>,
+    stream_recovery_finished: bool,
 }
 
 #[derive(Clone)]
@@ -220,9 +220,6 @@ struct ActorState {
     playback_committed: bool,
     position_base_seconds: Option<f64>,
     next_attempt_id: u64,
-    /// 输出流已重建成功、但仍需把「设备不可用」失败快照保留到该时刻之后再
-    /// 发布 `Idle`（见 `OUTPUT_RECOVERY_HOLD`）。`None` 表示无待恢复窗口。
-    output_recovery_deadline: Option<Instant>,
 }
 
 impl ActorState {
@@ -236,7 +233,6 @@ impl ActorState {
             playback_committed: false,
             position_base_seconds: None,
             next_attempt_id: 1,
-            output_recovery_deadline: None,
         }
     }
 
@@ -454,7 +450,7 @@ enum WorkerEvent {
     Retired {
         identity: AttemptIdentity,
     },
-    OutputFailed,
+    OutputFailed(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -496,9 +492,10 @@ async fn run_actor(
     worker_events_tx: mpsc::UnboundedSender<WorkerEvent>,
     mut shutdown: watch::Receiver<bool>,
     snapshots: watch::Sender<PlaybackSnapshot>,
-    mut stream: Stream,
+    stream: Stream,
     output: OutputRuntime,
 ) {
+    let mut device = OutputStream::new(stream);
     let mut state = ActorState::new();
     let mut progress = tokio::time::interval(PROGRESS_POLL_INTERVAL);
     progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -513,59 +510,41 @@ async fn run_actor(
                 }
             }
             Some(event) = worker_events.recv() => {
-                let output_failed = matches!(event, WorkerEvent::OutputFailed);
-                handle_worker_event(
-                    event,
-                    &mut state,
-                    &snapshots,
-                    &output,
-                    &worker_events_tx,
-                ).await;
-                if output_failed {
-                    // 设备被拔/禁用：先按失败停止，再尝试重建输出流，避免逐首跳歌。
-                    //
-                    // `handle_worker_event` 已经把 `Failed(EngineExited)` 发布出去了。
-                    // `watch` 只保留最新值，所以重建成功后的 `Idle` **不能**在同一个
-                    // 事件轮次里紧接着发布——上层按 `timing.playback.status_poll_ms`
-                    // （默认 1s）轮询快照，否则「设备不可用 → 暂停自动出队」分支
-                    // 与日志永远读不到失败信号。这里只登记恢复截止时间，真正的
-                    // `Idle` 由 `maybe_finish_output_recovery` 在窗口结束后发布。
-                    match rebuild_output_stream(&output, &worker_events_tx) {
-                        Ok(rebuilt) => match rebuilt.play() {
-                            Ok(()) => {
-                                stream = rebuilt;
-                                state.output_recovery_deadline =
-                                    Some(Instant::now() + OUTPUT_RECOVERY_HOLD);
-                                tracing::warn!(
-                                    hold_seconds = OUTPUT_RECOVERY_HOLD.as_secs(),
-                                    "音频输出设备已重建，失败信号保留一个可见窗口后恢复可用"
-                                );
-                            }
-                            Err(error) => {
-                                tracing::warn!(%error, "重建音频输出流后启动失败，播放器保持不可用");
-                            }
-                        },
-                        Err(error) => {
-                            tracing::warn!(%error, "重建音频输出流失败，播放器保持不可用");
-                        }
-                    }
+                match event {
+                    WorkerEvent::OutputFailed(generation) => device.recover(
+                        generation,
+                        &mut state,
+                        &snapshots,
+                        &output,
+                        |generation| rebuild_output_stream(&output, &worker_events_tx, generation),
+                    ),
+                    event => handle_worker_event(
+                        event,
+                        &mut state,
+                        &snapshots,
+                        &output,
+                        &worker_events_tx,
+                    ).await,
                 }
             }
             Some(envelope) = commands.recv() => {
-                let result = handle_command(
-                    envelope.command,
-                    &mut state,
-                    &snapshots,
-                    &output,
-                    &worker_events_tx,
-                );
+                let result = if device.stream.is_none()
+                    && matches!(&envelope.command, EngineCommand::Start { .. })
+                {
+                    Err(EngineError::Unavailable("default audio output device failed".to_owned()))
+                } else {
+                    handle_command(
+                        envelope.command,
+                        &mut state,
+                        &snapshots,
+                        &output,
+                        &worker_events_tx,
+                    )
+                };
                 let _ = envelope.response_tx.send(result);
             }
             _ = progress.tick() => {
                 refresh_progress(&mut state, &snapshots, &output);
-                // 设备恢复窗口到期才发布 `Idle`：保证 `Failed(EngineExited)` 至少
-                // 能被上层轮询采样到一次（见 `OUTPUT_RECOVERY_HOLD`）。
-                maybe_finish_output_recovery(&mut state, &snapshots, Instant::now());
                 // 看门狗：回收超时的解码线程被标记为孤儿后，立即恢复排队中的起播。
                 let before = state.retiring_workers.len();
                 orphan_expired_retiring_workers(&mut state);
@@ -579,8 +558,67 @@ async fn run_actor(
             }
         }
     }
-    // 保持 cpal 输出流存活到 actor 退出；重建时这里读到的是最新一条流。
-    drop(stream);
+}
+
+struct OutputStream<S> {
+    stream: Option<S>,
+    generation: u64,
+    rebuilt_at: Option<Instant>,
+}
+
+impl<S> OutputStream<S> {
+    fn new(stream: S) -> Self {
+        Self {
+            stream: Some(stream),
+            generation: INITIAL_OUTPUT_GENERATION,
+            rebuilt_at: None,
+        }
+    }
+
+    fn recover(
+        &mut self,
+        failed_generation: u64,
+        state: &mut ActorState,
+        snapshots: &watch::Sender<PlaybackSnapshot>,
+        output: &OutputRuntime,
+        rebuild: impl FnOnce(u64) -> Result<S, EngineError>,
+    ) {
+        if failed_generation != self.generation || self.stream.is_none() {
+            return;
+        }
+        // Both streams use the same PCM buffer. Stop the old callback before starting a new one.
+        drop(self.stream.take());
+        self.generation += 1;
+        let result = if self
+            .rebuilt_at
+            .is_some_and(|at| at.elapsed() < OUTPUT_REBUILD_SETTLE)
+        {
+            Err(EngineError::Unavailable(
+                "replacement audio output failed shortly after startup".to_owned(),
+            ))
+        } else {
+            rebuild(self.generation)
+        };
+        match result {
+            Ok(stream) => {
+                self.stream = Some(stream);
+                self.rebuilt_at = Some(Instant::now());
+                // Preserve the decoder, pending PCM, rendered-sample clock and pause state.
+                // EngineExited is terminal to consumers, so don't publish it for a recovered swap.
+                tracing::warn!("音频输出设备发生故障，已重建输出流并保留当前播放会话");
+            }
+            Err(error) => {
+                tracing::warn!("重建音频输出流失败，播放器保持不可用：{error}");
+                state.pending_launch = None;
+                retire_active_worker(state, &output.audio);
+                state.active = None;
+                state.playback_committed = false;
+                state.position_base_seconds = None;
+                mark_output_lost(state);
+                state.publish(snapshots);
+            }
+        }
+    }
 }
 
 struct OutputRuntime {
@@ -619,28 +657,22 @@ fn open_output_stream(
     let capacity_samples = (format.samples_per_second() * pcm_buffer_duration.as_secs_f64())
         .ceil()
         .max(f64::from(format.channels)) as usize;
-    let audio = Arc::new(PcmBuffer::new(capacity_samples));
-    let volume = Arc::new(AtomicU8::new(100));
-    let duck = Arc::new(AtomicU8::new(100));
+    let output = OutputRuntime {
+        audio: Arc::new(PcmBuffer::new(capacity_samples)),
+        volume: Arc::new(AtomicU8::new(100)),
+        duck: Arc::new(AtomicU8::new(100)),
+        format,
+        io_timeout,
+    };
     let stream = build_output_stream(
         &device,
         stream_config,
         sample_format,
-        audio.clone(),
-        volume.clone(),
-        duck.clone(),
+        &output,
         worker_events_tx,
+        INITIAL_OUTPUT_GENERATION,
     )?;
-    Ok((
-        stream,
-        OutputRuntime {
-            audio,
-            volume,
-            duck,
-            format,
-            io_timeout,
-        },
-    ))
+    Ok((stream, output))
 }
 
 /// 音频设备丢失后重建 cpal 输出流：复用现有 PCM 缓冲与音量，仅重新打开默认设备。
@@ -648,6 +680,7 @@ fn open_output_stream(
 fn rebuild_output_stream(
     output: &OutputRuntime,
     worker_events_tx: &mpsc::UnboundedSender<WorkerEvent>,
+    generation: u64,
 ) -> Result<Stream, EngineError> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or_else(|| {
@@ -665,35 +698,36 @@ fn rebuild_output_stream(
             "default audio output format changed after device loss".to_owned(),
         ));
     }
-    build_output_stream(
+    let stream = build_output_stream(
         &device,
         stream_config,
         sample_format,
-        output.audio.clone(),
-        output.volume.clone(),
-        output.duck.clone(),
+        output,
         worker_events_tx.clone(),
-    )
+        generation,
+    )?;
+    stream.play().map_err(|error| {
+        EngineError::Unavailable(format!("start rebuilt audio output stream: {error}"))
+    })?;
+    Ok(stream)
 }
 
 fn build_output_stream(
     device: &cpal::Device,
     config: StreamConfig,
     sample_format: SampleFormat,
-    audio: Arc<PcmBuffer>,
-    volume: Arc<AtomicU8>,
-    duck: Arc<AtomicU8>,
+    output: &OutputRuntime,
     worker_events_tx: mpsc::UnboundedSender<WorkerEvent>,
+    generation: u64,
 ) -> Result<Stream, EngineError> {
     macro_rules! build {
         ($sample:ty) => {
             build_typed_output_stream::<$sample>(
                 device,
                 config,
-                audio,
-                volume,
-                duck,
+                output,
                 worker_events_tx,
+                generation,
             )
         };
     }
@@ -720,17 +754,16 @@ fn build_output_stream(
 fn build_typed_output_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    audio: Arc<PcmBuffer>,
-    volume: Arc<AtomicU8>,
-    duck: Arc<AtomicU8>,
+    output: &OutputRuntime,
     worker_events_tx: mpsc::UnboundedSender<WorkerEvent>,
+    generation: u64,
 ) -> Result<Stream, EngineError>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let callback_audio = audio;
-    let callback_volume = volume;
-    let callback_duck = duck;
+    let callback_audio = output.audio.clone();
+    let callback_volume = output.volume.clone();
+    let callback_duck = output.duck.clone();
     let stream_events = worker_events_tx;
     device
         .build_output_stream(
@@ -743,7 +776,7 @@ where
                 );
             },
             move |_| {
-                let _ = stream_events.send(WorkerEvent::OutputFailed);
+                let _ = stream_events.send(WorkerEvent::OutputFailed(generation));
             },
             None,
         )
@@ -793,6 +826,8 @@ fn handle_command(
                 stream: stream.clone(),
                 end_behavior,
                 paused: false,
+                startup_seek_seconds: trustworthy_position(seek_seconds),
+                stream_recovery_finished: false,
             });
             state.pending_launch = Some(PendingLaunch {
                 session,
@@ -832,7 +867,13 @@ fn handle_command(
                 ));
             }
             let position = trustworthy_position(state.snapshot.position_seconds);
-            if state.playback_committed && position.is_none() {
+            let seek_seconds = position.or_else(|| {
+                state
+                    .active
+                    .as_ref()
+                    .and_then(|active| active.startup_seek_seconds)
+            });
+            if state.playback_committed && seek_seconds.is_none() {
                 recovery_position_unknown(state, snapshots);
                 return Err(EngineError::Rejected(
                     "same-track recovery position is unknown".to_owned(),
@@ -846,11 +887,13 @@ fn handle_command(
                 session,
                 stream,
                 end_behavior: active.end_behavior,
-                seek_seconds: position,
+                seek_seconds,
             });
             state.position_base_seconds = None;
             state.snapshot.state = EngineState::Loading;
-            state.snapshot.position_seconds = None;
+            // 同一会话换源不是新歌。首帧前保留续播点，避免面板回零，也让本轮在
+            // 打开音源或定位时失败后，下一轮仍有可信的续播位置。
+            state.snapshot.position_seconds = position;
             state.snapshot.duration_seconds = None;
             state.snapshot.last_end_cause = None;
             state.snapshot.error = None;
@@ -858,6 +901,22 @@ fn handle_command(
             state.publish(snapshots);
             retire_active_worker(state, &output.audio);
             maybe_start_pending(state, output, worker_events_tx);
+            Ok(())
+        }
+        EngineCommand::FinishStreamRecovery { session } => {
+            ensure_current_session(state, session, "finish stream recovery")?;
+            if let Some(active) = state.active.as_mut() {
+                active.stream_recovery_finished = true;
+            }
+            if matches!(
+                state.snapshot.last_end_cause,
+                Some(EndCause::StreamRejected | EndCause::DecodeFailure)
+            ) && let Some(failure) = state.snapshot.failure.as_mut()
+                && failure.retryable
+            {
+                failure.retryable = false;
+                state.publish(snapshots);
+            }
             Ok(())
         }
         EngineCommand::Pause { session } => {
@@ -870,6 +929,12 @@ fn handle_command(
             match state.snapshot.state {
                 EngineState::Paused => return Ok(()),
                 EngineState::Loading | EngineState::Playing => {}
+                // 同会话的换源可能还在解析。锁存暂停意图，不把实际失败伪报成已暂停。
+                EngineState::Failed
+                    if matches!(
+                        state.snapshot.last_end_cause,
+                        Some(EndCause::StreamRejected | EndCause::DecodeFailure)
+                    ) => {}
                 _ => {
                     return Err(EngineError::Rejected(
                         "pause requires a loading or playing session".to_owned(),
@@ -940,7 +1005,7 @@ fn handle_command(
                     "seek position must be a finite non-negative number".to_owned(),
                 ));
             }
-            let Some(active) = state.active.as_ref() else {
+            let Some(active) = state.active.as_mut() else {
                 return Err(EngineError::Rejected(
                     "seek requires a playing or paused session".to_owned(),
                 ));
@@ -953,6 +1018,7 @@ fn handle_command(
                     "seek requires a playing or paused session".to_owned(),
                 ));
             }
+            active.startup_seek_seconds = Some(position_seconds);
             state.pending_launch = Some(PendingLaunch {
                 session,
                 stream: active.stream.clone(),
@@ -1094,12 +1160,7 @@ fn maybe_start_pending(
     });
 }
 
-/// 音频输出设备丢失时的唯一发布口径。
-///
-/// 必须让快照停在 `Failed` + `last_end_cause == EngineExited` + `failure_code ==
-/// engine_unavailable`：controller 的 `engine_unavailable` 分支靠这个失败信号
-/// 「暂停自动出队」，`last_end_cause` 则是它的持久化/诊断依据。清空这两项
-/// （尤其是同一次 select 分支里紧接着发布 `Idle`）等于把恢复依据抹掉。
+/// 输出流无法重建时保留 `engine_unavailable`，让控制器暂停自动出队。
 fn mark_output_lost(state: &mut ActorState) {
     state.snapshot.state = EngineState::Failed;
     state.snapshot.last_end_cause = Some(EndCause::EngineExited);
@@ -1108,41 +1169,6 @@ fn mark_output_lost(state: &mut ActorState) {
         "engine_unavailable",
         "default audio output device failed",
     ));
-}
-
-/// 输出流重建成功：播放器回到可用（`Idle`），此时才允许清空失败信号。
-///
-/// 上层只在「已看到过 `EngineExited`」之后才会等这次清空来恢复自动续播，
-/// 所以清空必须发生在**重建成功之后**（且已过 `OUTPUT_RECOVERY_HOLD`），
-/// 而不是设备丢失的那一轮。
-fn maybe_finish_output_recovery(
-    state: &mut ActorState,
-    snapshots: &watch::Sender<PlaybackSnapshot>,
-    now: Instant,
-) {
-    let Some(deadline) = state.output_recovery_deadline else {
-        return;
-    };
-    // 期间若已有新的播放会话接管（Start/Seek/Refresh 或设备再次丢失），
-    // 恢复窗口即刻作废，绝不能把活动会话覆盖成 `Idle`。
-    if state.snapshot.state != EngineState::Failed
-        || state.snapshot.last_end_cause != Some(EndCause::EngineExited)
-        || state.active.is_some()
-    {
-        state.output_recovery_deadline = None;
-        return;
-    }
-    if now < deadline {
-        // 保留 `Failed(EngineExited)` 供上层采样：`watch` 没有历史。
-        return;
-    }
-    state.output_recovery_deadline = None;
-    state.snapshot.state = EngineState::Idle;
-    state.snapshot.failure = None;
-    state.snapshot.error = None;
-    state.snapshot.last_end_cause = None;
-    state.publish(snapshots);
-    tracing::warn!("音频输出设备已重建，播放器恢复可用");
 }
 
 async fn handle_worker_event(
@@ -1165,6 +1191,9 @@ async fn handle_worker_event(
             position_seconds,
         } if state.active_attempt_matches(identity) => {
             state.playback_committed = true;
+            if let Some(active) = state.active.as_mut() {
+                active.startup_seek_seconds = None;
+            }
             // 兜底：worker 正常会用「流起点 + 已解码样本数 / 采样率」补齐缺失 PTS；
             // 万一仍无证据，也绝不让 position_base_seconds 永久为 None（否则
             // 进度/歌词永不推进，EOF 还会被误判为 DecodeFailure）。
@@ -1221,6 +1250,9 @@ async fn handle_worker_event(
         }
         WorkerEvent::Failed { identity, phase } if state.active_attempt_matches(identity) => {
             output.audio.retire(identity.id);
+            // 关掉输出后再取样：恢复应采用最后实际送出的 PCM 位置，
+            // 不能回到上一次进度 tick，也不能把尚未播放的缓冲算进去。
+            refresh_progress(state, snapshots, output);
             let (cause, code, message) = match phase {
                 WorkerFailurePhase::Opening => (
                     EndCause::StreamRejected,
@@ -1236,7 +1268,7 @@ async fn handle_worker_event(
             state.snapshot.state = EngineState::Failed;
             state.snapshot.last_end_cause = Some(cause);
             state.snapshot.error = Some(message.clone());
-            state.snapshot.failure = Some(Failure::new(code, message));
+            state.snapshot.failure = Some(stream_failure(state, code, message));
             state.publish(snapshots);
         }
         WorkerEvent::EofDrained { identity } if state.active_attempt_matches(identity) => {
@@ -1262,11 +1294,13 @@ async fn handle_worker_event(
             state.snapshot.last_end_cause = Some(end_cause);
             state.snapshot.error = (end_cause == EndCause::DecodeFailure)
                 .then_some("stream ended without trustworthy completion evidence".to_owned());
-            state.snapshot.failure =
-                (end_cause == EndCause::DecodeFailure).then_some(Failure::new(
+            state.snapshot.failure = (end_cause == EndCause::DecodeFailure).then(|| {
+                stream_failure(
+                    state,
                     "decode_failure",
                     "stream ended without trustworthy completion evidence",
-                ));
+                )
+            });
             if end_cause == EndCause::NaturalEnd {
                 state.active = None;
                 state.playback_committed = false;
@@ -1277,15 +1311,6 @@ async fn handle_worker_event(
         WorkerEvent::Retired { identity } => {
             retire_finished_worker(identity, state).await;
             maybe_start_pending(state, output, worker_events_tx);
-        }
-        WorkerEvent::OutputFailed => {
-            state.pending_launch = None;
-            retire_active_worker(state, &output.audio);
-            state.active = None;
-            state.playback_committed = false;
-            state.position_base_seconds = None;
-            mark_output_lost(state);
-            state.publish(snapshots);
         }
         _ => {}
     }
@@ -1410,6 +1435,15 @@ fn recovery_position_unknown(state: &mut ActorState, snapshots: &watch::Sender<P
     state.playback_committed = false;
     state.position_base_seconds = None;
     state.publish(snapshots);
+}
+
+fn stream_failure(state: &ActorState, code: &str, message: impl Into<String>) -> Failure {
+    let mut failure = Failure::new(code, message);
+    failure.retryable = state
+        .active
+        .as_ref()
+        .is_some_and(|active| !active.stream_recovery_finished);
+    failure
 }
 
 fn classify_eof(snapshot: &PlaybackSnapshot) -> EndCause {
@@ -2118,13 +2152,13 @@ mod tests {
     use super::{
         ActivePlayback, ActiveWorker, ActorState, AttemptIdentity, AudioEngine, DecodeFailureStage,
         EndBehavior, EndCause, EngineCommand, EngineError, EngineState, FrameDrain, FrameTimeline,
-        MAX_CONSECUTIVE_INVALID_PACKETS, OUTPUT_RECOVERY_HOLD, OutputFormat, OutputRuntime,
-        PacketSubmit, PcmBuffer, PlaybackSnapshot, REANCHOR_WINDOW_SECONDS, RetiringWorker,
-        SessionRef, StreamSource, WORKER_RETIRE_TIMEOUT, WorkerEvent, WorkerFailurePhase,
-        WorkerRequest, classify_eof, classify_packet_submit, ffmpeg_http_headers,
-        ffmpeg_input_options, flush_resampler, handle_command, handle_worker_event,
-        initialize_ffmpeg, maybe_finish_output_recovery, maybe_start_pending,
-        orphan_expired_retiring_workers, run_decode_worker,
+        INITIAL_OUTPUT_GENERATION, MAX_CONSECUTIVE_INVALID_PACKETS, OutputFormat, OutputRuntime,
+        OutputStream, PacketSubmit, PcmBuffer, PendingLaunch, PlaybackSnapshot,
+        REANCHOR_WINDOW_SECONDS, RetiringWorker, SessionRef, StreamSource, WORKER_RETIRE_TIMEOUT,
+        WorkerEvent, WorkerFailurePhase, WorkerRequest, classify_eof, classify_packet_submit,
+        ffmpeg_http_headers, ffmpeg_input_options, flush_resampler, handle_command,
+        handle_worker_event, initialize_ffmpeg, maybe_start_pending,
+        orphan_expired_retiring_workers, refresh_progress, run_decode_worker,
     };
 
     fn stream() -> StreamSource {
@@ -2301,6 +2335,8 @@ mod tests {
                 stream: stream(),
                 end_behavior: EndBehavior::NotifyController,
                 paused: false,
+                startup_seek_seconds: None,
+                stream_recovery_finished: false,
             }),
             active_worker: None,
             retiring_workers: Vec::new(),
@@ -2308,7 +2344,6 @@ mod tests {
             playback_committed: false,
             position_base_seconds: Some(0.0),
             next_attempt_id: 2,
-            output_recovery_deadline: None,
         }
     }
 
@@ -2376,7 +2411,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_failure_silences_buffered_pcm_before_recovery() {
+    async fn worker_failure_silences_buffered_pcm_and_captures_rendered_position() {
         let session = SessionRef {
             session_id: Uuid::new_v4(),
             generation: 1,
@@ -2390,7 +2425,11 @@ mod tests {
             task: tokio::spawn(async {}),
         });
         let cancelled = AtomicBool::new(false);
-        assert!(output.audio.push(1, &[0.25, -0.25], &cancelled));
+        // 模拟上次进度 tick 后已输出半秒，缓冲中还留半秒。
+        assert!(output.audio.push(1, &vec![0.25; 96_000], &cancelled));
+        output.audio.fill(&mut vec![0.0_f32; 48_000], 100, 100);
+        state.position_base_seconds = Some(42.0);
+        state.snapshot.position_seconds = Some(42.0);
         let (snapshots, _) = watch::channel(PlaybackSnapshot::default());
         let (events, _) = mpsc::unbounded_channel();
 
@@ -2407,6 +2446,7 @@ mod tests {
         .await;
 
         assert_eq!(state.snapshot.state, EngineState::Failed);
+        assert_eq!(state.snapshot.position_seconds, Some(42.5));
         assert_eq!(output.audio.active_attempt.load(Ordering::Acquire), 0);
         assert!(
             output
@@ -2418,123 +2458,164 @@ mod tests {
         );
     }
 
-    /// 回归（B19-P1-3 / V3）：设备丢失必须留下可观测的恢复依据。
-    ///
-    /// 基线缺陷：设备丢失分支先 `publish(Failed + EngineExited)`，再在**同一轮**
-    /// 里 `publish(Idle)` 并清 `last_end_cause`；`watch` 只保留最新值，订阅者
-    /// 因此永远读不到 `EngineExited`，「设备不可用 → 暂停自动出队」与它对应的
-    /// 日志实际不可达。这里直接驱动发布序列，断言 watch 的**最终**快照仍是
-    /// `Failed` + `EngineExited` + `engine_unavailable`。
     #[tokio::test]
-    async fn losing_the_output_device_keeps_the_engine_exited_evidence_observable() {
+    async fn output_rebuild_preserves_paused_session_pcm_and_checkpoint() {
         let session = SessionRef {
             session_id: Uuid::new_v4(),
             generation: 1,
         };
         let mut state = active_state(session, EngineState::Playing);
+        state.playback_committed = true;
+        state.position_base_seconds = Some(42.0);
+        state.snapshot.position_seconds = Some(42.0);
         let output = output();
         output.audio.activate(1, false);
+        let cancel = Arc::new(AtomicBool::new(false));
         state.active_worker = Some(ActiveWorker {
             identity: AttemptIdentity { id: 1, session },
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: cancel.clone(),
             task: tokio::spawn(async {}),
         });
-        let (snapshots, mut receiver) = watch::channel(PlaybackSnapshot::default());
+        assert!(output.audio.push(1, &vec![0.25; 48_000], &cancel));
+        output.audio.fill(&mut [0.0_f32; 24_000], 100, 100);
+        let (snapshots, mut receiver) = watch::channel(state.snapshot.clone());
         let (events, _) = mpsc::unbounded_channel();
-
-        handle_worker_event(
-            WorkerEvent::OutputFailed,
-            &mut state,
-            &snapshots,
-            &output,
-            &events,
-        )
-        .await;
-
-        // 设备丢失这一轮发布的快照：必须能区分「设备走了」与普通解码失败。
-        let published = receiver.borrow_and_update().clone();
-        assert_eq!(published.state, EngineState::Failed);
-        assert_eq!(published.last_end_cause, Some(EndCause::EngineExited));
-        assert_eq!(
-            published
-                .failure
-                .as_ref()
-                .map(|failure| failure.code.as_str()),
-            Some("engine_unavailable")
-        );
-
-        // 复刻重建成功后的时序：actor 只登记恢复截止时间，**不**在本轮发 `Idle`。
-        // 只要恢复窗口未到期，后续 tick 不得覆盖失败快照。
-        state.output_recovery_deadline = Some(Instant::now() + OUTPUT_RECOVERY_HOLD);
-        maybe_finish_output_recovery(&mut state, &snapshots, Instant::now());
-        assert!(
-            !receiver.has_changed().unwrap_or(false),
-            "恢复窗口内不得发布新快照（Idle 会覆盖唯一可见的 EngineExited）"
-        );
-        let observed = receiver.borrow_and_update().clone();
-        assert_eq!(observed.state, EngineState::Failed);
-        assert_eq!(observed.last_end_cause, Some(EndCause::EngineExited));
-
-        // 窗口到期后才允许回到 `Idle` 并清空失败信号（上层据此恢复自动续播）。
-        maybe_finish_output_recovery(
-            &mut state,
-            &snapshots,
-            Instant::now() + OUTPUT_RECOVERY_HOLD + Duration::from_millis(1),
-        );
-        let recovered = receiver.borrow_and_update().clone();
-        assert_eq!(recovered.state, EngineState::Idle);
-        assert_eq!(recovered.last_end_cause, None);
-        assert!(recovered.failure.is_none());
-        assert!(state.output_recovery_deadline.is_none());
-    }
-
-    /// 回归（V3 续）：恢复窗口内新的播放会话接管时，`Idle` 不得把它覆盖掉。
-    #[tokio::test]
-    async fn output_recovery_window_yields_to_a_new_session() {
-        let session = SessionRef {
-            session_id: Uuid::new_v4(),
-            generation: 1,
-        };
-        let mut state = active_state(session, EngineState::Playing);
-        let output = output();
-        let (snapshots, _) = watch::channel(PlaybackSnapshot::default());
-        let (events, _) = mpsc::unbounded_channel();
-
-        handle_worker_event(
-            WorkerEvent::OutputFailed,
-            &mut state,
-            &snapshots,
-            &output,
-            &events,
-        )
-        .await;
-        state.output_recovery_deadline = Some(Instant::now() + OUTPUT_RECOVERY_HOLD);
-
-        // 用户在设备恢复前点了新歌：`active` 已被重建，窗口必须失效。
         handle_command(
-            EngineCommand::Start {
-                session_id: Uuid::new_v4(),
-                generation: 2,
-                song_key: SongKey::new("bilibili", "BV1us411d75p").unwrap(),
-                stream: stream(),
-                end_behavior: EndBehavior::NotifyController,
-                seek_seconds: None,
-            },
+            EngineCommand::Pause { session },
             &mut state,
             &snapshots,
             &output,
             &events,
         )
         .unwrap();
+        assert_eq!(receiver.borrow_and_update().state, EngineState::Paused);
 
-        maybe_finish_output_recovery(
+        // Fake only the physical device. Run the production rebuild/retention decision.
+        let mut device = OutputStream::new(());
+        device.recover(
+            INITIAL_OUTPUT_GENERATION,
             &mut state,
             &snapshots,
-            Instant::now() + OUTPUT_RECOVERY_HOLD + Duration::from_millis(1),
+            &output,
+            |generation| {
+                assert_eq!(generation, INITIAL_OUTPUT_GENERATION + 1);
+                Ok(())
+            },
         );
-        assert_eq!(state.snapshot.state, EngineState::Loading);
-        assert_eq!(state.snapshot.generation, 2);
-        assert!(state.output_recovery_deadline.is_none());
+        assert!(!receiver.has_changed().unwrap());
+        assert!(state.current_session_matches(session));
+        assert!(state.playback_committed);
+        assert!(state.active_attempt_matches(AttemptIdentity { id: 1, session }));
+        assert!(!cancel.load(Ordering::Acquire));
+
+        // The old callback can already have queued a second error when the stream was dropped.
+        device.recover(
+            INITIAL_OUTPUT_GENERATION,
+            &mut state,
+            &snapshots,
+            &output,
+            |_| panic!("stale stream error must not trigger another rebuild"),
+        );
+        let mut pcm = [1.0_f32; 2];
+        output.audio.fill(&mut pcm, 100, 100);
+        assert_eq!(pcm, [0.0; 2]);
+        refresh_progress(&mut state, &snapshots, &output);
+        assert_eq!(receiver.borrow().position_seconds, Some(42.25));
+        handle_command(
+            EngineCommand::Resume { session },
+            &mut state,
+            &snapshots,
+            &output,
+            &events,
+        )
+        .unwrap();
+        assert_eq!(receiver.borrow().state, EngineState::Playing);
+        output.audio.fill(&mut pcm, 100, 100);
+        assert_eq!(pcm, [0.25; 2]);
+        refresh_progress(&mut state, &snapshots, &output);
+        assert!(receiver.borrow().position_seconds.unwrap() > 42.25);
+    }
+
+    #[test]
+    fn output_rebuild_does_not_replace_a_pending_seek() {
+        let session = SessionRef {
+            session_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let mut state = active_state(session, EngineState::Loading);
+        state.pending_launch = Some(PendingLaunch {
+            session,
+            stream: stream(),
+            end_behavior: EndBehavior::NotifyController,
+            seek_seconds: Some(37.0),
+        });
+        let (snapshots, receiver) = watch::channel(state.snapshot.clone());
+        let mut device = OutputStream::new(());
+        device.recover(
+            INITIAL_OUTPUT_GENERATION,
+            &mut state,
+            &snapshots,
+            &output(),
+            |_| Ok(()),
+        );
+        assert_eq!(receiver.borrow().state, EngineState::Loading);
+        let launch = state.pending_launch.unwrap();
+        assert_eq!(launch.session, session);
+        assert_eq!(launch.seek_seconds, Some(37.0));
+    }
+
+    #[tokio::test]
+    async fn failed_output_rebuild_remains_observably_unavailable() {
+        let session = SessionRef {
+            session_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        for asynchronous_start_failure in [false, true] {
+            let mut state = active_state(session, EngineState::Playing);
+            let output = output();
+            output.audio.activate(1, false);
+            let cancel = Arc::new(AtomicBool::new(false));
+            state.active_worker = Some(ActiveWorker {
+                identity: AttemptIdentity { id: 1, session },
+                cancel: cancel.clone(),
+                task: tokio::spawn(async {}),
+            });
+            let (snapshots, receiver) = watch::channel(state.snapshot.clone());
+            let mut device = OutputStream::new(());
+            if asynchronous_start_failure {
+                device.recover(
+                    INITIAL_OUTPUT_GENERATION,
+                    &mut state,
+                    &snapshots,
+                    &output,
+                    |_| Ok(()),
+                );
+                device.recover(
+                    INITIAL_OUTPUT_GENERATION + 1,
+                    &mut state,
+                    &snapshots,
+                    &output,
+                    |_| panic!("immediate startup errors must not start a rebuild loop"),
+                );
+            } else {
+                device.recover(
+                    INITIAL_OUTPUT_GENERATION,
+                    &mut state,
+                    &snapshots,
+                    &output,
+                    |_| Err(EngineError::Unavailable("no matching device".to_owned())),
+                );
+            }
+            let published = receiver.borrow();
+            assert_eq!(published.state, EngineState::Failed);
+            assert_eq!(published.last_end_cause, Some(EndCause::EngineExited));
+            let failure = published.failure.as_ref().unwrap();
+            assert_eq!(failure.code, "engine_unavailable");
+            assert!(!failure.retryable);
+            assert!(state.active.is_none());
+            assert!(device.stream.is_none());
+            assert!(cancel.load(Ordering::Acquire));
+        }
     }
 
     #[tokio::test]
@@ -2804,6 +2885,23 @@ mod tests {
             Some(37.0)
         );
         assert!(state.active_worker.is_none());
+
+        // 该次恢复若在首帧前失败，换源仍应按原目标定位，但不能声称已经播到那里。
+        state.snapshot.state = EngineState::Failed;
+        handle_command(
+            EngineCommand::RefreshStream {
+                session_id: new_session.session_id,
+                generation: new_session.generation,
+                stream: stream(),
+            },
+            &mut state,
+            &snapshots,
+            &output,
+            &events,
+        )
+        .unwrap();
+        assert_eq!(state.snapshot.position_seconds, None);
+        assert_eq!(state.pending_launch.unwrap().seek_seconds, Some(37.0));
     }
 
     #[tokio::test]
@@ -2870,6 +2968,124 @@ mod tests {
                 .and_then(|launch| launch.seek_seconds),
             Some(0.0)
         );
+    }
+
+    #[tokio::test]
+    async fn retry_open_failure_preserves_position_for_the_next_refresh() {
+        let session = SessionRef {
+            session_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let mut state = active_state(session, EngineState::Failed);
+        state.playback_committed = true;
+        state.snapshot.position_seconds = Some(47.0);
+        let output = output();
+        let (snapshots, _) = watch::channel(PlaybackSnapshot::default());
+        let (events, _) = mpsc::unbounded_channel();
+        let refresh = || EngineCommand::RefreshStream {
+            session_id: session.session_id,
+            generation: session.generation,
+            stream: stream(),
+        };
+
+        // 模拟第一轮重试；用测试 worker 代替实际网络解码。
+        let first = AttemptIdentity { id: 1, session };
+        state.active_worker = Some(ActiveWorker {
+            identity: first,
+            cancel: Arc::new(AtomicBool::new(false)),
+            task: tokio::spawn(async {}),
+        });
+        handle_command(refresh(), &mut state, &snapshots, &output, &events).unwrap();
+        assert_eq!(snapshots.borrow().state, EngineState::Loading);
+        assert_eq!(snapshots.borrow().position_seconds, Some(47.0));
+        assert_eq!(
+            state.pending_launch.take().unwrap().seek_seconds,
+            Some(47.0)
+        );
+        let retry = AttemptIdentity { id: 2, session };
+        state.active_worker = Some(ActiveWorker {
+            identity: retry,
+            cancel: Arc::new(AtomicBool::new(false)),
+            task: tokio::spawn(async {}),
+        });
+        handle_worker_event(
+            WorkerEvent::Failed {
+                identity: retry,
+                phase: WorkerFailurePhase::Opening,
+            },
+            &mut state,
+            &snapshots,
+            &output,
+            &events,
+        )
+        .await;
+
+        // 第一轮尚未出声，不应丢掉原进度或拒绝第二轮换源。
+        handle_command(refresh(), &mut state, &snapshots, &output, &events).unwrap();
+        assert_eq!(state.snapshot.position_seconds, Some(47.0));
+        assert_eq!(state.pending_launch.unwrap().seek_seconds, Some(47.0));
+    }
+
+    #[tokio::test]
+    async fn pause_during_failed_attempt_keeps_replacement_silent_until_resume() {
+        let session = SessionRef {
+            session_id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let mut state = active_state(session, EngineState::Failed);
+        state.snapshot.last_end_cause = Some(EndCause::DecodeFailure);
+        state.snapshot.position_seconds = Some(20.0);
+        let output = output();
+        let (snapshots, _) = watch::channel(PlaybackSnapshot::default());
+        let (events, _) = mpsc::unbounded_channel();
+
+        handle_command(
+            EngineCommand::Pause { session },
+            &mut state,
+            &snapshots,
+            &output,
+            &events,
+        )
+        .unwrap();
+        assert_eq!(state.snapshot.state, EngineState::Failed);
+        let active = state.active.as_ref().unwrap();
+        assert!(active.paused);
+        // 模拟替代 worker 已启动并写入首帧。
+        let identity = AttemptIdentity { id: 2, session };
+        state.active_worker = Some(ActiveWorker {
+            identity,
+            cancel: Arc::new(AtomicBool::new(false)),
+            task: tokio::spawn(async {}),
+        });
+        state.snapshot.state = EngineState::Loading;
+        output.audio.activate(identity.id, active.paused);
+        let cancelled = AtomicBool::new(false);
+        assert!(output.audio.push(identity.id, &[0.25_f32; 2], &cancelled));
+        handle_worker_event(
+            WorkerEvent::Started {
+                identity,
+                position_seconds: Some(20.0),
+            },
+            &mut state,
+            &snapshots,
+            &output,
+            &events,
+        )
+        .await;
+        assert_eq!(state.snapshot.state, EngineState::Paused);
+        let mut out = [1.0_f32; 2];
+        output.audio.fill(&mut out, 100, 100);
+        assert_eq!(out, [0.0; 2]);
+        handle_command(
+            EngineCommand::Resume { session },
+            &mut state,
+            &snapshots,
+            &output,
+            &events,
+        )
+        .unwrap();
+        output.audio.fill(&mut out, 100, 100);
+        assert_eq!(out, [0.25; 2]);
     }
 
     #[test]

@@ -198,6 +198,8 @@ pub struct PlaybackCore {
     engine: Arc<dyn AudioEngine>,
     source_timeout: Duration,
     generation: Arc<AtomicU64>,
+    /// 已由引擎接受的播放代；失败的新请求不能取消仍在播的旧会话的流恢复。
+    accepted_generation: Arc<AtomicU64>,
     runtime_identity: Arc<str>,
     login: LoginCoordinator,
     resolve_cache: Arc<Mutex<ResolveCache>>,
@@ -228,6 +230,7 @@ impl PlaybackCore {
             engine,
             source_timeout,
             generation: Arc::new(AtomicU64::new(0)),
+            accepted_generation: Arc::new(AtomicU64::new(0)),
             runtime_identity: Uuid::new_v4().to_string().into(),
             login: LoginCoordinator::default(),
             resolve_cache: Arc::new(Mutex::new(ResolveCache::default())),
@@ -247,6 +250,7 @@ impl PlaybackCore {
             engine,
             source_timeout,
             generation: Arc::new(AtomicU64::new(0)),
+            accepted_generation: Arc::new(AtomicU64::new(0)),
             runtime_identity: Uuid::new_v4().to_string().into(),
             login: LoginCoordinator::default(),
             resolve_cache: Arc::new(Mutex::new(ResolveCache::default())),
@@ -649,6 +653,8 @@ impl PlaybackCore {
             return Err(PlaybackCoreError::Cancelled);
         };
         start_result?;
+        self.accepted_generation
+            .fetch_max(generation, Ordering::SeqCst);
 
         self.spawn_playback_statistics(session_id, generation, song_key.clone(), requested);
         self.spawn_stream_retry(
@@ -994,8 +1000,8 @@ impl PlaybackCore {
     }
 
     /// 观察真实引擎状态并写统计。首次 Playing 记一次播放；最终 Failed 才记失败。
-    /// 流重试的瞬时 Failed 会继续变化，因此延迟一个短窗口后复查当前会话；SQL 围栏
-    /// 再保证重复快照、并发观察者只计一次。换代或 session 不符立即退出。
+    /// 流重试期间的 Failed 不算终态；SQL 围栏保证重复快照只计一次。
+    /// 已接受的引擎会话换代或 session 不符时立即退出。
     fn spawn_playback_statistics(
         &self,
         session_id: Uuid,
@@ -1007,7 +1013,7 @@ impl PlaybackCore {
             return;
         };
         let engine = self.engine.clone();
-        let latest_generation = self.generation.clone();
+        let latest_generation = self.accepted_generation.clone();
         tokio::spawn(async move {
             let mut snapshots = engine.subscribe();
             loop {
@@ -1029,26 +1035,21 @@ impl PlaybackCore {
                                 .record_play(&song_key, session_id, generation, requested)
                                 .await;
                         }
-                        EngineState::Failed => {
-                            tokio::time::sleep(Duration::from_millis(750)).await;
-                            let current = engine.subscribe().borrow().clone();
-                            if generation_is_latest(&latest_generation, generation)
-                                && current.generation == generation
-                                && current.session_id == Some(session_id)
-                                && current.state == EngineState::Failed
-                            {
-                                let code = current
-                                    .failure
-                                    .as_ref()
-                                    .map(|failure| failure.code.as_str())
-                                    .unwrap_or_else(|| {
-                                        end_cause_failure_code(current.last_end_cause)
-                                    });
-                                cache
-                                    .record_failure(&song_key, session_id, generation, code)
-                                    .await;
-                                return;
-                            }
+                        EngineState::Failed
+                            if !snapshot
+                                .failure
+                                .as_ref()
+                                .is_some_and(|failure| failure.retryable) =>
+                        {
+                            let code = snapshot
+                                .failure
+                                .as_ref()
+                                .map(|failure| failure.code.as_str())
+                                .unwrap_or_else(|| end_cause_failure_code(snapshot.last_end_cause));
+                            cache
+                                .record_failure(&song_key, session_id, generation, code)
+                                .await;
+                            return;
                         }
                         EngineState::Stopped => return,
                         _ => {}
@@ -1076,123 +1077,149 @@ impl PlaybackCore {
         let catalog = self.catalog.clone();
         let engine = self.engine.clone();
         let source_timeout = self.source_timeout;
-        let latest_generation = self.generation.clone();
+        let latest_generation = self.accepted_generation.clone();
         let audio_cache = self.audio_cache.clone();
         let resolve_cache = self.resolve_cache.clone();
         tokio::spawn(async move {
-            let mut snapshots = engine.subscribe();
-            // 第一轮：缓存优先。
-            if !wait_for_stream_failure(&mut snapshots, &latest_generation, generation, session_id)
+            let finalizer = engine.clone();
+            let accepted_generation = latest_generation.clone();
+            async move {
+                let mut snapshots = engine.subscribe();
+                // 第一轮：缓存优先。
+                if !wait_for_stream_failure(
+                    &mut snapshots,
+                    &latest_generation,
+                    generation,
+                    session_id,
+                )
                 .await
-            {
-                return;
-            }
-            // 流失败表示源站 URL 和本地代理文件都可能已过期，
-            // 解析替代音源前先将两者删除。
-            if let Some(cache) = &audio_cache {
-                cache.invalidate(&song_key).await;
-            }
-            {
-                let mut cache = resolve_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.invalidate(&song_key);
-            }
-            let Some(stream) = resolve_stream_retry(
-                &catalog,
-                &song_key,
-                resolver_locator.as_ref(),
-                source_timeout,
-            )
-            .await
-            else {
-                return;
-            };
-            {
-                let mut cache = resolve_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.put(song_key.clone(), stream.clone(), unix_epoch_ms());
-            }
-            if !generation_is_latest(&latest_generation, generation)
-                || !snapshot_is_stream_failure(&snapshots.borrow(), generation, session_id)
-            {
-                return;
-            }
-            // 第一轮重试音源同样改写为本地代理地址，保证与初始播放走同一缓存条目。
-            let stream = match &audio_cache {
-                Some(cache) => {
-                    cache
-                        .rewrite(&song_key, metadata.as_ref(), None, stream)
-                        .await
+                {
+                    return;
                 }
-                None => stream,
-            };
-            if let Err(error) = engine
-                .command(EngineCommand::RefreshStream {
-                    session_id,
-                    generation,
-                    stream,
-                })
+                // 流失败表示源站 URL 和本地代理文件都可能已过期，
+                // 解析替代音源前先将两者删除。
+                if let Some(cache) = &audio_cache {
+                    cache.invalidate(&song_key).await;
+                }
+                {
+                    let mut cache = resolve_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cache.invalidate(&song_key);
+                }
+                let Some(stream) = resolve_stream_retry(
+                    &catalog,
+                    &song_key,
+                    resolver_locator.as_ref(),
+                    source_timeout,
+                )
                 .await
-            {
-                tracing::warn!(%song_key, %error, "stream retry command failed");
-            }
-            // 第二轮：跳过缓存——第一轮刷新后仍失败，清除缓存并直连源站。
-            if !wait_for_stream_failure_after_refresh(
-                &mut snapshots,
-                &latest_generation,
-                generation,
-                session_id,
-            )
-            .await
-            {
-                return;
-            }
-            let Some(stream) = resolve_stream_retry(
-                &catalog,
-                &song_key,
-                resolver_locator.as_ref(),
-                source_timeout,
-            )
-            .await
-            else {
-                return;
-            };
-            {
-                let mut cache = resolve_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.put(song_key.clone(), stream.clone(), unix_epoch_ms());
-            }
-            if !generation_is_latest(&latest_generation, generation)
-                || !snapshot_is_stream_failure(&snapshots.borrow(), generation, session_id)
-            {
-                return;
-            }
-            // 直连源站刷新流地址。
-            if let Err(error) = engine
-                .command(EngineCommand::RefreshStream {
-                    session_id,
+                else {
+                    return;
+                };
+                {
+                    let mut cache = resolve_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !generation_is_latest(&latest_generation, generation)
+                        || !snapshot_is_stream_failure(&snapshots.borrow(), generation, session_id)
+                    {
+                        return;
+                    }
+                    cache.put(song_key.clone(), stream.clone(), unix_epoch_ms());
+                }
+                // 第一轮重试音源同样改写为本地代理地址，保证与初始播放走同一缓存条目。
+                let stream = match &audio_cache {
+                    Some(cache) => {
+                        cache
+                            .rewrite(&song_key, metadata.as_ref(), None, stream)
+                            .await
+                    }
+                    None => stream,
+                };
+                if let Err(error) = engine
+                    .command(EngineCommand::RefreshStream {
+                        session_id,
+                        generation,
+                        stream,
+                    })
+                    .await
+                {
+                    tracing::warn!(%song_key, %error, "stream retry command failed");
+                    // 拒绝不会保证产生新快照，不能永远等待这次刷新触发状态变化。
+                    return;
+                }
+                // 第二轮：跳过缓存——第一轮刷新后仍失败，清除缓存并直连源站。
+                if !wait_for_stream_failure_after_refresh(
+                    &mut snapshots,
+                    &latest_generation,
                     generation,
-                    stream: stream.clone(),
-                })
+                    session_id,
+                )
                 .await
-            {
-                tracing::warn!(%song_key, %error, "stream retry command failed");
+                {
+                    return;
+                }
+                let Some(stream) = resolve_stream_retry(
+                    &catalog,
+                    &song_key,
+                    resolver_locator.as_ref(),
+                    source_timeout,
+                )
+                .await
+                else {
+                    return;
+                };
+                {
+                    let mut cache = resolve_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !generation_is_latest(&latest_generation, generation)
+                        || !snapshot_is_stream_failure(&snapshots.borrow(), generation, session_id)
+                    {
+                        return;
+                    }
+                    cache.put(song_key.clone(), stream.clone(), unix_epoch_ms());
+                }
+                // 直连源站刷新流地址。
+                if let Err(error) = engine
+                    .command(EngineCommand::RefreshStream {
+                        session_id,
+                        generation,
+                        stream: stream.clone(),
+                    })
+                    .await
+                {
+                    tracing::warn!(%song_key, %error, "stream retry command failed");
+                }
+                // 直连播放成功后，把本次音源写回缓存（后台预热：下次播放直接命中）。
+                if let Some(cache) = audio_cache {
+                    spawn_cache_prefetch(
+                        cache,
+                        engine,
+                        latest_generation,
+                        song_key,
+                        stream,
+                        metadata,
+                        generation,
+                        session_id,
+                    );
+                }
             }
-            // 直连播放成功后，把本次音源写回缓存（后台预热：下次播放直接命中）。
-            if let Some(cache) = audio_cache {
-                spawn_cache_prefetch(
-                    cache,
-                    engine,
-                    latest_generation,
-                    song_key,
-                    stream,
-                    metadata,
-                    generation,
-                    session_id,
-                );
+            .await;
+            // 失败信号何时成为终态由实际重试任务决定，不靠控制器猜时间。
+            // 旧任务的完成命令携带精确会话，不能修改后继歌曲。
+            if generation_is_latest(&accepted_generation, generation)
+                && finalizer.subscribe().borrow().session_id == Some(session_id)
+            {
+                let _ = finalizer
+                    .command(EngineCommand::FinishStreamRecovery {
+                        session: SessionRef {
+                            session_id,
+                            generation,
+                        },
+                    })
+                    .await;
             }
         });
     }
@@ -2250,7 +2277,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_remote_stream_is_resolved_again_for_the_same_session() {
+    async fn failed_remote_stream_retries_even_after_a_new_request_fails() {
         let source = Arc::new(RetrySource {
             resolve_count: AtomicUsize::new(0),
             seen_locators: Mutex::new(Vec::new()),
@@ -2266,6 +2293,16 @@ mod tests {
             )
             .await
             .unwrap();
+        // 新请求未进入引擎：原会话仍是当前歌曲，必须保留它的流恢复。
+        assert!(
+            core.play(
+                SongKey::new("unregistered", "other-song").unwrap(),
+                None,
+                EndBehavior::NotifyController
+            )
+            .await
+            .is_err()
+        );
 
         engine.snapshot_tx.send_replace(PlaybackSnapshot {
             generation: receipt.generation,
@@ -2351,10 +2388,10 @@ mod tests {
             ..PlaybackSnapshot::default()
         });
 
-        // 等两轮 RefreshStream 全部发出。
+        // 两轮 RefreshStream 发出后，才允许控制器认定流恢复耗尽。
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if engine.commands.lock().unwrap().len() >= 3 {
+                if engine.commands.lock().unwrap().len() >= 4 {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -2370,9 +2407,11 @@ mod tests {
             [
                 EngineCommand::Start { .. },
                 EngineCommand::RefreshStream { stream: first, .. },
-                EngineCommand::RefreshStream { stream: second, .. }
+                EngineCommand::RefreshStream { stream: second, .. },
+                EngineCommand::FinishStreamRecovery { session },
             ] if first.url.as_str() == "https://example.test/audio-2.mp3"
                 && second.url.as_str() == "https://example.test/audio-3.mp3"
+                && *session == receipt.session_ref()
         ));
     }
 

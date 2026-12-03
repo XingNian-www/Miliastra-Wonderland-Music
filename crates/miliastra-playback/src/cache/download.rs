@@ -284,6 +284,9 @@ async fn run_download(
             }
         }
     };
+    // 文件与注册表已经完成，先唤醒流式读取端发送结束帧，不能让 SQLite 挡住 EOF。
+    handle.finished.store(true, Ordering::SeqCst);
+    notify.notify_waiters();
     // 注册表锁已释放：在阻塞线程池同步元数据索引，标记完整并记录字节数
     // （失败仅 warning，不影响缓存可用性，下次对账可补齐）。
     if let Some(size) = completed_size {
@@ -297,9 +300,6 @@ async fn run_download(
         })
         .await;
     }
-    // 标记下载结束并唤醒所有等待方（最后一块数据后不再有推进通知）。
-    handle.finished.store(true, Ordering::SeqCst);
-    notify.notify_waiters();
     // 完成一个完整文件后做一次容量回收。
     if completed {
         trim_cache(inner.clone(), max_bytes).await;
@@ -365,9 +365,19 @@ async fn download_to_file(
             limits.max_bytes
         ));
     }
-    let mut file = tokio::fs::File::create(part_file)
-        .await
-        .map_err(|error| format!("创建缓存文件失败: {error}"))?;
+    // 响应头可能在任务被替换后才返回；在锁内确认所有权再创建共享 .part。
+    let mut file = {
+        let entries = inner.entries.read().await;
+        if !entries.get(hash).is_some_and(|entry| {
+            matches!(&entry.state, EntryState::Downloading(handle)
+                if Arc::ptr_eq(&handle.token, &task_handle.token))
+        }) {
+            return Err("下载任务身份已失效".to_owned());
+        }
+        tokio::fs::File::create(part_file)
+            .await
+            .map_err(|error| format!("创建缓存文件失败: {error}"))?
+    };
     let mut written = 0usize;
     loop {
         let chunk = tokio::time::timeout(limits.request_timeout, response.chunk())
@@ -395,6 +405,10 @@ async fn download_to_file(
         file.write_all(&chunk)
             .await
             .map_err(|error| format!("写入缓存文件失败: {error}"))?;
+        // Tokio File 的写入任务可能尚未结束；flush 后其他句柄才能按已发布的长度读取。
+        file.flush()
+            .await
+            .map_err(|error| format!("刷新缓存数据失败: {error}"))?;
         drop(entries);
         written += chunk.len();
         task_handle.bytes.store(written, Ordering::SeqCst);

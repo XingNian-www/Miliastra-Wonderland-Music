@@ -113,6 +113,7 @@ pub(crate) enum SessionReconciliation {
     Match,
     Restarted,
     Replaced,
+    Stale,
     Unknown,
 }
 
@@ -749,7 +750,7 @@ impl RequestStateStore {
     }
 }
 
-fn player_session_reconciliation(
+pub(super) fn player_session_reconciliation(
     active: bool,
     current: Option<&PlaybackSessionBinding>,
     incoming: Option<&PlaybackSessionBinding>,
@@ -773,6 +774,14 @@ fn player_session_reconciliation(
             if existing.runtime_identity != incoming.runtime_identity =>
         {
             SessionReconciliation::Restarted
+        }
+        (Some(existing), Some(incoming))
+            if incoming.generation < existing.generation
+                || (incoming.generation == existing.generation
+                    && !existing.session_id.is_empty()
+                    && !incoming.session_id.is_empty()) =>
+        {
+            SessionReconciliation::Stale
         }
         (Some(_), Some(_)) => SessionReconciliation::Replaced,
         (_, None) => SessionReconciliation::Unknown,
@@ -2249,10 +2258,23 @@ mod tests {
             store
                 .lock()
                 .unwrap()
-                .reconcile_player_session(Some(binding))
+                .reconcile_player_session(Some(binding.clone()))
                 .unwrap(),
             SessionReconciliation::Match
         );
+        let mut older = binding.clone();
+        older.generation -= 1;
+        older.session_id = "test-older-session".into();
+        let mut conflicting = binding.clone();
+        conflicting.session_id = "test-conflicting-session".into();
+        for stale in [older, conflicting] {
+            let mut store = store.lock().unwrap();
+            assert_eq!(
+                store.reconcile_player_session(Some(stale)).unwrap(),
+                SessionReconciliation::Stale
+            );
+            assert_eq!(store.snapshot.session_binding.as_ref(), Some(&binding));
+        }
         let replacement = PlaybackSessionBinding {
             runtime_identity: "native-runtime-B".to_string(),
             session_id: String::new(),

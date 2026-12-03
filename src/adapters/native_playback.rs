@@ -228,8 +228,8 @@ impl NativePlaybackAdapter {
             Ok(operation) => {
                 let cancellation = self.playback.clone();
                 ControlDispatch::deferred_with_cancel(
-                    move || match operation.wait() {
-                        Ok(()) => ControlDispatchOutcome::acknowledged("ok"),
+                    move || match operation.wait_started() {
+                        Ok(started) => ControlDispatchOutcome::PlayStarted(Box::new(started)),
                         Err(error) => dispatch_error(error),
                     },
                     move || {
@@ -356,7 +356,7 @@ fn end_behavior_name(end_behavior: EndBehavior) -> &'static str {
     }
 }
 
-fn end_cause_name(end_cause: EndCause) -> &'static str {
+pub(super) fn end_cause_name(end_cause: EndCause) -> &'static str {
     match end_cause {
         EndCause::NaturalEnd => "natural_end",
         EndCause::Replaced => "replaced",

@@ -21,12 +21,17 @@ use miliastra_kernel::clock::{Clock, WallClock};
 
 pub(crate) trait MusicPlayerBackend: Clone + Send + Sync + 'static {
     fn status(&self) -> Result<PlayerStatus>;
-    fn play(&self, track: &PlayableTrack, requested: bool) -> Result<String>;
+    /// Returns evidence from this exact acknowledged start, not the periodic observation cache.
+    fn play(&self, track: &PlayableTrack, requested: bool) -> Result<PlayerStatus>;
     /// 恢复播放：携带起始位置（秒），None 表示从头播放。
     ///
     /// 重启恢复活动歌曲时由控制器调用，走新引擎会话；默认实现从头播放，
     /// 需要 seek 的后端自行覆盖（内置引擎支持从指定进度续播）。
-    fn play_restored(&self, track: &PlayableTrack, _seek_seconds: Option<f64>) -> Result<String> {
+    fn play_restored(
+        &self,
+        track: &PlayableTrack,
+        _seek_seconds: Option<f64>,
+    ) -> Result<PlayerStatus> {
         self.play(track, false)
     }
     /// 报告服务商级别的“此候选不可播放”错误。
@@ -286,6 +291,7 @@ pub(crate) enum PlaybackNavigation {
 
 #[derive(Clone, Debug)]
 struct PlaybackAttempt {
+    started: PlayerStatus,
     previous_playback: PlaybackRuntimeState,
     started_at_ms: u64,
 }
@@ -632,28 +638,33 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
         })?;
         log::info!("开始播放「{}」：正在切到该曲目", request.keyword);
         Ok(PlaybackAttempt {
+            started: PlayerStatus::default(),
             previous_playback,
             started_at_ms,
         })
     }
 
     fn play_request(&self, request: &PlaybackRequest) -> Result<PlaybackAttempt> {
-        let attempt = self.begin_playback_attempt(request)?;
+        let mut attempt = self.begin_playback_attempt(request)?;
         let result = request
             .track
             .as_ref()
             .ok_or_else(|| anyhow!("播放请求缺少结构化曲目"))
             .and_then(|track| self.backend.play(track, !request.requester.is_empty()));
         self.record_attempt_outcome(request, attempt.started_at_ms, result.is_ok());
-        if let Err(error) = result {
-            if let Err(restore_error) = self.restore_failed_attempt(&attempt, "dispatch_failed") {
-                log::error!(
-                    "播放「{}」失败（步骤：向后端派发播放请求），且失败后恢复原播放状态也失败（{restore_error:#}）；本次播放未生效，队列保持原状等待下次重试：{error:#}",
-                    request.keyword
-                );
+        attempt.started = match result {
+            Ok(started) => started,
+            Err(error) => {
+                if let Err(restore_error) = self.restore_failed_attempt(&attempt, "dispatch_failed")
+                {
+                    log::error!(
+                        "播放「{}」失败（步骤：向后端派发播放请求），且失败后恢复原播放状态也失败（{restore_error:#}）；本次播放未生效，队列保持原状等待下次重试：{error:#}",
+                        request.keyword
+                    );
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         Ok(attempt)
     }
 
@@ -699,78 +710,48 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
         if let Some(progress) = initial_progress {
             status.progress = progress;
         }
-        // 播放成功消息里的音量显示引擎当前实际音量（音量命令是异步渐变，
-        // 请求元数据里没有音量，之前硬编码 0 导致「播放: … 音量0」）。
-        // **立即回报**：play 回包返回后不再等真实开播信号（6.1.8 加的 1.5s 有界等待
-        // 会让 @点歌 的回执明显变慢，6.1.7 是直接回报的）。这里只做一次**非阻塞**的
-        // 状态读取，用于补齐音量与引擎会话号；返回瞬间就已可见的失败仍然按失败处理
-        // （交给上层换源），但不会 sleep、不会拖慢回执。
-        // 之后才到的失败由监听循环的失败处理路径额外报错（见 workers 的播放失败回报）。
-        if let Ok(current) = self.backend.status() {
-            status.volume = current.volume;
-            // **运行时身份必须补上**（B07-P0-4）。
-            //
-            // `status_from_request` 只能从请求元数据拼状态，而 `runtime_identity`
-            // 是"哪个播放器运行时"的属性、请求里没有；旧实现忘了在这里补，
-            // 于是确认状态恒为空身份。下游 `inspect_player_session`
-            // （`controller.rs`「runtime_identity.is_empty() → Unknown」）与
-            // `player_session_binding`（空身份 → None）会把这次成功起播判成
-            // 「会话未确认」，恢复播放后的会话绑定因此**恒为空操作**：
-            // 续播点无法落库、下次观测把同一运行时当成换了会话。
-            //
-            // 身份属于运行时而不是曲目，所以**不受 `matches_request` 约束**：
-            // 刚起播的瞬间播放器可能还在报上一首，此时它的身份依然是对的。
-            status.runtime_identity = current.runtime_identity.clone();
-            let matches_request = current
-                .current_track
-                .as_ref()
-                .zip(request.track.as_ref())
-                .is_some_and(|(current_track, requested)| {
-                    current_track.track_ref.key == requested.track_ref.key
-                });
-            if matches_request && !current.failure_code.trim().is_empty() {
-                // **失败必须回滚 attempt**（B07-P0-2）。
-                //
-                // play 的同步回包是"已派发"，真正的即时失败要到这次状态读取才可见；
-                // 旧实现直接 `bail!`，把状态永久留在 `Starting`：
-                // - 状态机卡死：`play_restored` 把 `Starting` 当崩溃残留清掉，
-                //   monitor 的自动出队也拿不到可判定的状态；
-                // - 阻断换源：裸 `anyhow!` 让上层
-                //   `downcast_ref::<PlayerControlFailure>()` 必然落空，
-                //   于是判成 `QueueBlockingFailure`（保留队首、不换源），
-                //   而本函数自己的注释承诺"交给上层换源"。
-                //
-                // 这里做两件**本次范围内**能做的事：
-                //
-                // 1. 恢复派发前的播放状态，让状态机不再停在 `Starting`；
-                // 2. 把这次派发记成失败，崩溃恢复不会误以为它"从未派发"。
-                //
-                // 3. 把**分类结论**随返回值一起交给上层（`PlaybackVerification::Failed`）。
-                //
-                // 这是 B07-P0-2 的后半段。之前这里 `bail!` 一个裸 `anyhow!`，
-                // 上层 `downcast_ref::<PlayerControlFailure>()` 必然落空，于是把
-                // 「该音源不可用」判成 `QueueBlockingFailure`（保留队首、不换源）——
-                // 而本函数的注释一直承诺"交给上层换源"。现在不用猜错误类型了：
-                // 变体里直接带 `retryable`，上层据此决定换源还是阻塞。
-                self.record_attempt_outcome(request, attempt.started_at_ms, false);
-                self.restore_failed_attempt(attempt, "dispatch_failed")?;
-                let reason = format!(
-                    "播放器报告失败: {}: {}",
-                    current.failure_code, current.failure_message
-                );
-                return Ok(PlaybackVerification::Failed {
-                    retryable: !immediate_failure_is_source_scoped(&current),
-                    reason,
-                });
-            }
-            if matches_request {
-                status.session_id = current.session_id.clone();
-                status.generation = current.generation;
-            }
+        // Confirm from the same ACK that accepted this start. A cached sample for the same
+        // track may still report the preceding session's progress or terminal failure.
+        let current = &attempt.started;
+        status.volume = current.volume;
+        status
+            .runtime_identity
+            .clone_from(&current.runtime_identity);
+        let matches_request = current
+            .current_track
+            .as_ref()
+            .zip(request.track.as_ref())
+            .is_some_and(|(actual, requested)| actual.track_ref.key == requested.track_ref.key);
+        if matches_request
+            && !current.failure_code.trim().is_empty()
+            && !stream_recovery_pending(current)
+        {
+            let reason = format!(
+                "播放器报告失败: {}: {}",
+                current.failure_code, current.failure_message
+            );
+            let retryable = !immediate_failure_is_source_scoped(current);
+            self.record_attempt_outcome(request, attempt.started_at_ms, false);
+            self.restore_failed_attempt(attempt, "dispatch_failed")?;
+            return Ok(PlaybackVerification::Failed { retryable, reason });
+        }
+        if matches_request {
+            status.session_id.clone_from(&current.session_id);
+            status.generation = current.generation;
         }
         self.record_observation(&status, classify_observation(&status))?;
         let message = format_play_message(&status);
+        if !status.session_id.is_empty() {
+            let _ = self.reconcile_player_session(&self.playback_state.snapshot()?, &status)?;
+        }
         self.confirm_playback_success(request, &status)?;
+        if !status.session_id.is_empty() && !status.runtime_identity.is_empty() {
+            // The exact ACK resolves any pending recovery without waiting for the sampled cache.
+            *self
+                .runtime_recovery
+                .lock()
+                .map_err(|_| anyhow!("待恢复播放器 runtime 锁已损坏"))? = None;
+        }
         log::info!("起播已确认：{message}");
         Ok(PlaybackVerification::Success { status, message })
     }
@@ -869,20 +850,24 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
         let mut attempt = self.begin_playback_attempt(&request)?;
         let result = self.backend.play_restored(active_track, seek_seconds);
         self.record_attempt_outcome(&request, attempt.started_at_ms, result.is_ok());
-        if let Err(error) = result {
-            if let Err(restore_error) = self.restore_failed_attempt(&attempt, "dispatch_failed") {
-                log::error!(
-                    "恢复上次播放失败（步骤：向引擎派发恢复请求），且恢复原播放状态也失败（{restore_error:#}）；本次恢复未生效，队列已清空该请求等待重新点歌：{error:#}"
-                );
+        attempt.started = match result {
+            Ok(started) => started,
+            Err(error) => {
+                if let Err(restore_error) = self.restore_failed_attempt(&attempt, "dispatch_failed")
+                {
+                    log::error!(
+                        "恢复上次播放失败（步骤：向引擎派发恢复请求），且恢复原播放状态也失败（{restore_error:#}）；本次恢复未生效，队列已清空该请求等待重新点歌：{error:#}"
+                    );
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         let verification = self.verify_playback_started(&request, &mut attempt, seek_seconds)?;
         // 起播即时失败（恢复也救不回来）：这次恢复没有发生，按失败上报给调用方。
         // 分类结论（`retryable`）在这里没有消费者——恢复播放没有换源路径，上层
         // 只会记一条 warn；但错误文本必须把引擎失败原因透出来，便于排查。
-        let status = match verification {
-            PlaybackVerification::Success { status, .. } => status,
+        match verification {
+            PlaybackVerification::Success { .. } => {}
             PlaybackVerification::Failed { reason, .. } => {
                 return Err(anyhow!("恢复上次播放时起播即时失败：{reason}"));
             }
@@ -910,8 +895,6 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
                 ),
             }
         }
-        // 恢复会话是新引擎会话：立即绑定，避免监控把新会话误判为 runtime 重启。
-        let _ = self.reconcile_player_session(&self.playback_state.snapshot()?, &status)?;
         // 只在真正发生恢复时输出：进度是可读的秒数，不是调试结构。
         let seek_note = match seek_seconds {
             Some(seconds) => format!("从 {seconds:.0} 秒处继续"),
@@ -1013,6 +996,21 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
             && (!runtime_has_session
                 || (!status.failure_code.trim().is_empty() && !status_matches_active));
 
+        let mut session_reconciliation = self.inspect_player_session(&runtime_snapshot, &status)?;
+        if session_reconciliation == SessionReconciliation::Stale
+            || (session_reconciliation == SessionReconciliation::Bound
+                && runtime_snapshot
+                    .active_request
+                    .as_ref()
+                    .is_some_and(|active| {
+                        !active.expected_session_id.is_empty()
+                            && (active.expected_generation != status.generation
+                                || active.expected_session_id != status.session_id.trim())
+                    }))
+        {
+            return Ok(QueueAdvanceDecision::None);
+        }
+
         {
             let mut recovery = self
                 .runtime_recovery
@@ -1048,7 +1046,6 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
             }
         }
 
-        let mut session_reconciliation = self.inspect_player_session(&runtime_snapshot, &status)?;
         match session_reconciliation {
             SessionReconciliation::Restarted => {
                 if incoming_live_session_verified {
@@ -1124,6 +1121,7 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
             SessionReconciliation::Idle => {
                 let _ = self.reconcile_player_session(&runtime_snapshot, &status)?;
             }
+            SessionReconciliation::Stale => return Ok(QueueAdvanceDecision::None),
             SessionReconciliation::Match | SessionReconciliation::Unknown => {}
         }
         if runtime_snapshot.active_request.is_some()
@@ -1145,12 +1143,15 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
             let Some(expected_active) = active.identity() else {
                 return Ok(QueueAdvanceDecision::None);
             };
-            if !self.record_observation_for_active_with_policy(
-                expected_active,
-                &status,
-                classify_observation(&status),
-                immediate_observation,
-            )? {
+            // 尚在换源的失败快照不能覆盖最后可靠的恢复点。
+            if !stream_recovery_pending(&status)
+                && !self.record_observation_for_active_with_policy(
+                    expected_active,
+                    &status,
+                    classify_observation(&status),
+                    immediate_observation,
+                )?
+            {
                 log::trace!("丢弃过期的播放器观测：写入前发现活动请求已被新请求替换");
                 return Ok(QueueAdvanceDecision::None);
             }
@@ -1289,6 +1290,11 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
                 );
                 return Ok(QueueAdvanceDecision::None);
             }
+            if stream_recovery_pending(&status) {
+                // 换源中可能长时间停留在失败快照；该快照不能启动放弃曲目的计时。
+                self.engine_failure_at_ms.store(0, Ordering::Relaxed);
+                return Ok(QueueAdvanceDecision::None);
+            }
             if status.failure_retryable {
                 log::error!(
                     "播放「{}」失败（引擎错误码 {}：{}）",
@@ -1299,8 +1305,8 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
                 log::warn!("该失败可重试：曲目保留在队首，等待引擎重新播放，不切下一首");
                 return Ok(QueueAdvanceDecision::None);
             }
-            // 不可重试失败：core 层仍会流重试（第一轮缓存、第二轮清缓存直连），
-            // 这里给重试留窗口，持续失败超过窗口才清除缓存并推进队列。
+            // 只计入终态失败；流恢复尚在进行时不会到这里。
+            // 保留短暂复核窗口，避免一次失败采样就清缓存和推进队列。
             let now_ms = self.wall_clock.unix_millis();
             let first_seen = self.engine_failure_at_ms.load(Ordering::Relaxed);
             if first_seen == 0 {
@@ -2111,6 +2117,14 @@ fn terminal_outcome_key(status: &PlayerStatus) -> String {
     )
 }
 
+fn stream_recovery_pending(status: &PlayerStatus) -> bool {
+    status.failure_retryable
+        && matches!(
+            status.last_end_cause.as_str(),
+            "stream_rejected" | "decode_failure"
+        )
+}
+
 fn is_notify_controller_natural_end(status: &PlayerStatus) -> bool {
     status.end_behavior == "notify_controller" && status.last_end_cause == "natural_end"
 }
@@ -2222,6 +2236,7 @@ fn describe_reconciliation(reconciliation: SessionReconciliation) -> &'static st
         SessionReconciliation::Match => "与当前会话一致",
         SessionReconciliation::Restarted => "播放器已重启",
         SessionReconciliation::Replaced => "会话已被替换",
+        SessionReconciliation::Stale => "早于已绑定会话",
         SessionReconciliation::Unknown => "无法判断",
     }
 }
@@ -2400,20 +2415,11 @@ mod tests {
                 return Ok(SessionReconciliation::Unknown);
             };
             let current = self.session_binding.lock().unwrap();
-            Ok(match current.as_ref() {
-                None => SessionReconciliation::Bound,
-                Some(existing)
-                    if existing.runtime_identity == incoming.runtime_identity
-                        && existing.session_id == incoming.session_id
-                        && existing.generation == incoming.generation =>
-                {
-                    SessionReconciliation::Match
-                }
-                Some(existing) if existing.runtime_identity != incoming.runtime_identity => {
-                    SessionReconciliation::Restarted
-                }
-                Some(_) => SessionReconciliation::Replaced,
-            })
+            Ok(super::super::state::player_session_reconciliation(
+                true,
+                current.as_ref(),
+                Some(&incoming),
+            ))
         }
 
         fn reconcile_player_session(
@@ -2473,6 +2479,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeBackend {
         statuses: Arc<Mutex<VecDeque<PlayerStatus>>>,
+        exact_start: Option<PlayerStatus>,
         paused: Arc<Mutex<u32>>,
         resumed: Arc<Mutex<u32>>,
         play_calls: Arc<AtomicU32>,
@@ -2491,6 +2498,7 @@ mod tests {
         fn new(statuses: Vec<PlayerStatus>) -> Self {
             Self {
                 statuses: Arc::new(Mutex::new(statuses.into())),
+                exact_start: None,
                 paused: Arc::new(Mutex::new(0)),
                 resumed: Arc::new(Mutex::new(0)),
                 play_calls: Arc::new(AtomicU32::new(0)),
@@ -2529,12 +2537,12 @@ mod tests {
                 .unwrap_or_default())
         }
 
-        fn play(&self, _track: &PlayableTrack, _requested: bool) -> Result<String> {
+        fn play(&self, _track: &PlayableTrack, _requested: bool) -> Result<PlayerStatus> {
             self.play_calls.fetch_add(1, Ordering::Relaxed);
             if self.play_error {
                 return Err(anyhow!("play failed"));
             }
-            Ok(String::new())
+            self.exact_start.clone().map_or_else(|| self.status(), Ok)
         }
 
         fn pause(&self) -> Result<String> {
@@ -2563,7 +2571,7 @@ mod tests {
             &self,
             track: &PlayableTrack,
             seek_seconds: Option<f64>,
-        ) -> Result<String> {
+        ) -> Result<PlayerStatus> {
             self.restored_seeks.lock().unwrap().push(seek_seconds);
             if let Some((entered, release)) = &self.restore_barriers {
                 entered.wait();
@@ -3443,9 +3451,7 @@ mod tests {
         assert_eq!(status.session_id, "session-7");
         assert_eq!(status.generation, 5);
         assert_eq!(status.volume, 42, "音量仍应取播放器实际值");
-        // 确认状态要能被**下游会话对账**直接接受：这正是空身份会打断的那一步。
-        // （绑定本身发生在观测循环的 `reconcile_player_session`，
-        //  `confirm_playback_success` 不负责绑定会话。）
+        // 确认结束前即绑定会话：下一次监控读取可能仍然滞后。
         assert!(
             controller.player_session_binding(&status).is_some(),
             "确认状态必须能生成会话绑定；空身份会在这里返回 None，绑定成为空操作"
@@ -3455,12 +3461,9 @@ mod tests {
             controller
                 .inspect_player_session(&runtime, &status)
                 .unwrap(),
-            SessionReconciliation::Bound,
-            "有身份的确认状态应被接受为新会话（空身份会返回 Unknown）"
+            SessionReconciliation::Match,
+            "起播确认时已绑定该会话"
         );
-        controller
-            .reconcile_player_session(&runtime, &status)
-            .unwrap();
         assert!(
             controller
                 .playback_state
@@ -3469,6 +3472,118 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "对账之后必须真的把引擎会话绑上"
+        );
+    }
+
+    #[test]
+    fn same_track_replay_ignores_cached_failures_and_older_session_samples() {
+        let mut request = request();
+        request.queue_item_id = Some(71);
+        let old_live = PlayerStatus {
+            runtime_identity: "test-runtime".into(),
+            session_id: "test-session-1".into(),
+            generation: 1,
+            ..status("测试歌曲", &request.uri(), 93.0, 180.0)
+        };
+        let old_failure = PlayerStatus {
+            status: "stopped".into(),
+            failure_code: "track_unavailable".into(),
+            ..old_live.clone()
+        };
+        let old_end = PlayerStatus {
+            status: "stopped".into(),
+            end_behavior: "notify_controller".into(),
+            last_end_cause: "natural_end".into(),
+            ..old_live.clone()
+        };
+        let new_start = PlayerStatus {
+            session_id: "test-session-2".into(),
+            generation: 2,
+            progress: 0.0,
+            ..old_live.clone()
+        };
+        let mut backend = FakeBackend::new(vec![old_failure.clone()]);
+        backend.exact_start = Some(new_start.clone());
+        let controller = controller(backend.clone());
+        let prior_request = PlaybackRequest {
+            queue_item_id: None,
+            ..request.clone()
+        };
+        controller
+            .confirm_playback_success(&prior_request, &old_live)
+            .unwrap();
+        controller
+            .reconcile_player_session(&controller.playback_state.snapshot().unwrap(), &old_live)
+            .unwrap();
+
+        let PlaybackVerification::Success { status, .. } =
+            controller.play_and_verify(&request).unwrap()
+        else {
+            panic!("the previous generation's failure must not roll back this start");
+        };
+        assert_eq!(
+            (status.session_id, status.generation),
+            (new_start.session_id.clone(), 2)
+        );
+        assert_eq!(
+            backend.status().unwrap().failure_code,
+            old_failure.failure_code
+        );
+        assert_eq!(
+            *controller.playback_state.confirm_dequeues.lock().unwrap(),
+            [None, Some(71)]
+        );
+        let committed = controller.playback_state.snapshot().unwrap();
+        let active = committed.active_request.unwrap();
+        assert_eq!(
+            (active.expected_session_id, active.expected_generation),
+            (new_start.session_id.clone(), 2)
+        );
+        let context = QueueAdvanceContext {
+            queue_empty: false,
+            has_pending_playback_task: false,
+            command_executing: false,
+        };
+        for stale in [old_live, old_end, old_failure] {
+            assert_eq!(
+                controller
+                    .maybe_advance_queue_for_reload(stale, context.clone())
+                    .unwrap(),
+                QueueAdvanceDecision::None
+            );
+            let persisted = controller.playback_state.snapshot().unwrap();
+            assert_eq!(persisted.last_observation, committed.last_observation);
+            assert_eq!(
+                controller
+                    .playback_state
+                    .session_binding
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .generation,
+                2
+            );
+            assert!(
+                controller
+                    .playback_state
+                    .handled_terminals
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let new_end = PlayerStatus {
+            status: "stopped".into(),
+            end_behavior: "notify_controller".into(),
+            last_end_cause: "natural_end".into(),
+            ..new_start
+        };
+        assert_eq!(
+            controller.maybe_advance_queue(new_end, context).unwrap(),
+            QueueAdvanceDecision::AdvanceQueue {
+                reason: "自然结束"
+            }
         );
     }
 
@@ -3844,7 +3959,41 @@ mod tests {
             command_executing: false,
         };
 
-        // 不可重试的播放中失败：先给 core 流重试留窗口，首 tick 只记录不推进。
+        let pending = PlayerStatus {
+            failure_retryable: true,
+            ..failure.clone()
+        };
+        let last_good = controller
+            .playback_state
+            .snapshot()
+            .unwrap()
+            .last_observation;
+        assert_eq!(
+            controller
+                .maybe_advance_queue(pending.clone(), context.clone())
+                .unwrap(),
+            QueueAdvanceDecision::None
+        );
+        controller.pause_for_hall_expiry().unwrap();
+        manual_clock.advance(Duration::from_secs(16)).unwrap();
+        controller.resume_by_user().unwrap();
+        // 继续之后仍可能收到暂停前的失败观测；不能据此切歌或覆盖可靠续播点。
+        assert_eq!(
+            controller
+                .maybe_advance_queue(pending, context.clone())
+                .unwrap(),
+            QueueAdvanceDecision::None
+        );
+        assert_eq!(
+            controller
+                .playback_state
+                .snapshot()
+                .unwrap()
+                .last_observation,
+            last_good
+        );
+
+        // 换源耗尽才进入终态的复核窗口，首 tick 不推进。
         assert_eq!(
             controller
                 .maybe_advance_queue(failure.clone(), context.clone())

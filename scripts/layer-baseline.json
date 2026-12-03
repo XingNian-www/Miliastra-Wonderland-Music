@@ -2009,10 +2009,10 @@
     },
     "src/adapters/native_playback.rs": {
       "lines": 494,
-      "pub_items": 2
+      "pub_items": 3
     },
     "src/adapters/player.rs": {
-      "lines": 425,
+      "lines": 527,
       "pub_items": 2
     },
     "src/adapters/native_playback/volume_smoother.rs": {
@@ -2088,7 +2088,7 @@
       "pub_items": 5
     },
     "src/composition/application/playback.rs": {
-      "lines": 663,
+      "lines": 700,
       "pub_items": 5
     },
     "src/composition/application/playlist_window.rs": {
@@ -2480,7 +2480,7 @@
       "pub_items": 39
     },
     "src/features/playback/controller.rs": {
-      "lines": 5762,
+      "lines": 5911,
       "pub_items": 42
     },
     "src/features/playback/dedup.rs": {
@@ -2504,8 +2504,8 @@
       "pub_items": 16
     },
     "src/features/playback/state.rs": {
-      "lines": 2442,
-      "pub_items": 51
+      "lines": 2464,
+      "pub_items": 52
     },
     "src/features/reply_template/card_games.rs": {
       "lines": 1033,
@@ -2804,7 +2804,7 @@
       "pub_items": 30
     },
     "src/runtime/player_io.rs": {
-      "lines": 3532,
+      "lines": 3534,
       "pub_items": 85
     },
     "src/runtime/recovery.rs": {

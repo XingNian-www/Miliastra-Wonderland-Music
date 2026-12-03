@@ -16,7 +16,7 @@ use crate::catalog::{
     NeteaseAdapter, ProviderAccountStatus, ProviderId, ProviderRegistry, QqMusicAdapter,
     SourceAdapter, SourceCatalog,
 };
-use crate::core::{PlaybackCore, PlaybackCoreError};
+use crate::core::{PlaybackCore, PlaybackCoreError, StartReceipt};
 use crate::credentials::{
     CredentialRefreshLease, CredentialStatus, CredentialStore, DAILY_REFRESH_INTERVAL_MS,
     ProviderCredential, RefreshOutcome,
@@ -58,7 +58,7 @@ pub struct PlaybackHandle {
 }
 
 pub struct PlaybackOperation {
-    reply: std_mpsc::Receiver<Result<(), PlaybackError>>,
+    reply: std_mpsc::Receiver<Result<PlaybackSnapshot, PlaybackError>>,
 }
 
 pub struct PlaylistImportOperation {
@@ -189,7 +189,7 @@ enum Command {
         Reply<crate::catalog::ImportedPlaylist>,
         oneshot::Receiver<()>,
     ),
-    Play(PlayableTrack, bool, Option<f64>, Reply<()>),
+    Play(PlayableTrack, bool, Option<f64>, Reply<PlaybackSnapshot>),
     /// 预加载音源解析结果（fire-and-forget，无回复；失败静默）。
     Preload(PlayableTrack),
     Pause(Reply<()>),
@@ -264,7 +264,7 @@ enum LyricState {
 }
 
 struct PendingPlay {
-    reply: Reply<()>,
+    reply: Reply<PlaybackSnapshot>,
     cancellation: oneshot::Sender<()>,
     task: TokioJoinHandle<PlayCompletion>,
 }
@@ -751,6 +751,11 @@ impl PlaybackHandle {
 
 impl PlaybackOperation {
     pub fn wait(self) -> Result<(), PlaybackError> {
+        self.wait_started().map(|_| ())
+    }
+
+    /// Wait for acknowledgement with the exact native session accepted for this start.
+    pub fn wait_started(self) -> Result<PlaybackSnapshot, PlaybackError> {
         self.reply
             .recv()
             .map_err(|_| PlaybackError::RuntimeStopped)?
@@ -1123,8 +1128,11 @@ async fn run_commands(
                                         .await
                                 }),
                             });
+                            let started =
+                                started_snapshot(core.snapshot(), &receipt, &completion.track);
                             active_session = Some(receipt.session_ref());
                             active_track = Some(completion.track);
+                            started
                         })
                         .map_err(PlaybackError::from),
                     Err(error) => Err(PlaybackError::Internal(format!(
@@ -1842,6 +1850,35 @@ async fn search(
                 .map_err(|error| PlaybackError::Internal(error.to_string()))
         })
         .collect()
+}
+
+fn started_snapshot(
+    snapshot: EngineSnapshot,
+    receipt: &StartReceipt,
+    track: &PlayableTrack,
+) -> PlaybackSnapshot {
+    let mut started = if snapshot.generation == receipt.generation
+        && snapshot.session_id == Some(receipt.session_id)
+    {
+        public_snapshot(snapshot, Some(track), None)
+    } else {
+        // The engine watch may lag or already be on another session. Only device-wide fields
+        // may cross that boundary; the accepted session comes from the operation receipt.
+        public_snapshot(
+            EngineSnapshot {
+                runtime_identity: snapshot.runtime_identity,
+                generation: receipt.generation,
+                session_id: Some(receipt.session_id),
+                state: EngineState::Loading,
+                volume: snapshot.volume,
+                ..EngineSnapshot::default()
+            },
+            None,
+            None,
+        )
+    };
+    started.track = Some(track.clone());
+    started
 }
 
 fn public_snapshot(
@@ -2778,6 +2815,7 @@ mod tests {
                 | EngineCommand::SetVolume { .. }
                 | EngineCommand::SetDuckGain { .. }
                 | EngineCommand::RefreshStream { .. }
+                | EngineCommand::FinishStreamRecovery { .. }
                 | EngineCommand::Seek { .. } => {}
             }
             Ok(())
@@ -2822,7 +2860,9 @@ mod tests {
                 EngineCommand::Resume { .. } => snapshot.state = EngineState::Playing,
                 EngineCommand::Stop { .. } => snapshot.state = EngineState::Stopped,
                 EngineCommand::SetVolume { volume } => snapshot.volume = *volume,
-                EngineCommand::RefreshStream { .. } | EngineCommand::Seek { .. } => {}
+                EngineCommand::RefreshStream { .. }
+                | EngineCommand::FinishStreamRecovery { .. }
+                | EngineCommand::Seek { .. } => {}
                 // duck 只作用于实际输出增益，不改持久的 snapshot.volume。
                 EngineCommand::SetDuckGain { .. } => {}
             }
@@ -3727,6 +3767,69 @@ mod tests {
         ));
 
         runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn replaying_same_track_acknowledges_a_distinct_native_session() {
+        let runtime = test_runtime();
+        let handle = runtime.handle();
+        let track = playable_track("test-repeated-track");
+        let first = handle.play(track.clone()).unwrap().wait_started().unwrap();
+        let second = handle
+            .play_with_seek(track.clone(), false, Some(3.0))
+            .unwrap()
+            .wait_started()
+            .unwrap();
+        assert!(!first.runtime_identity.is_empty());
+        assert_eq!(first.runtime_identity, second.runtime_identity);
+        assert_eq!(second.generation, first.generation + 1);
+        assert!(first.session_id.is_some());
+        assert!(second.session_id.is_some());
+        assert_ne!(first.session_id, second.session_id);
+        assert_eq!(first.track, Some(track.clone()));
+        assert_eq!(second.track, Some(track));
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn start_ack_never_copies_failure_from_a_different_session() {
+        let old_session = Uuid::new_v4();
+        let track = playable_track("test-repeated-track");
+        let receipt = StartReceipt {
+            session_id: Uuid::new_v4(),
+            generation: 2,
+        };
+        let old = EngineSnapshot {
+            runtime_identity: "test-runtime".into(),
+            generation: 1,
+            session_id: Some(old_session),
+            state: EngineState::Failed,
+            song_key: Some(track.track_ref.key.to_song_key().unwrap()),
+            volume: 63,
+            position_seconds: Some(15.0),
+            last_end_cause: Some(EndCause::DecodeFailure),
+            failure: Some(Failure::new("decode_failure", "test failure")),
+            ..EngineSnapshot::default()
+        };
+        let ack = started_snapshot(old.clone(), &receipt, &track);
+        assert_eq!(
+            (ack.generation, ack.session_id, ack.volume),
+            (2, Some(receipt.session_id), 63)
+        );
+        assert_eq!(ack.track, Some(track.clone()));
+        assert!(
+            ack.position_seconds.is_none() && ack.last_end_cause.is_none() && ack.failure.is_none()
+        );
+        let matched = started_snapshot(
+            EngineSnapshot {
+                generation: receipt.generation,
+                session_id: Some(receipt.session_id),
+                ..old
+            },
+            &receipt,
+            &track,
+        );
+        assert_eq!(matched.failure.unwrap().code, "decode_failure");
     }
 
     #[test]

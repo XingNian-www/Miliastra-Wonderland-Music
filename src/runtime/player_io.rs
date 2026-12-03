@@ -179,11 +179,13 @@ pub enum PlayerControl {
     InvalidateAudioCache(miliastra_playback::TrackKey),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ControlDispatchOutcome {
     Acknowledged {
         response: String,
     },
+    /// Exact native start acknowledgement, independent of the sampled observation cache.
+    PlayStarted(Box<miliastra_playback::PlaybackSnapshot>),
     Rejected {
         reason: String,
         /// 控制端口提供的稳定后端错误码。

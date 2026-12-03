@@ -24,6 +24,10 @@ pub(crate) enum EngineCommand {
         generation: u64,
         stream: StreamSource,
     },
+    /// 该会话的自动换源耗尽；此后流失败才允许上层放弃该曲。
+    FinishStreamRecovery {
+        session: SessionRef,
+    },
     Pause {
         session: SessionRef,
     },

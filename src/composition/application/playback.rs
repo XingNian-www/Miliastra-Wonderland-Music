@@ -64,6 +64,13 @@ impl AppServices {
             log::debug!("配置重载待处理，跳过自动下一曲（原因：{reason}）");
             return Ok(());
         }
+        // 自动任务可能比已经入队的手动切歌更晚执行。正式任务串行，但监控作出
+        // 决策与提交任务不是原子的；不能用旧决定覆盖此时已建立的播放请求。
+        let playback = self.business.business.playback_state_snapshot()?;
+        if !automatic_advance_state_is_current(&playback) {
+            log::debug!("跳过已过期的自动下一曲：播放状态已经改变（原因：{reason}）");
+            return Ok(());
+        }
         self.playback
             .playback_application
             .clone()
@@ -259,6 +266,14 @@ fn song_request_decision_is_open(
 /// 当前请求进入终态后，队列仍会持久化并由替代进程继续消费。
 fn automatic_advance_allowed(live_configs: &crate::config::LiveConfigs) -> bool {
     !live_configs.has_pending_reload()
+}
+
+fn automatic_advance_state_is_current(playback: &PlaybackRuntimeState) -> bool {
+    playback.active_request.is_none()
+        && matches!(
+            playback.state,
+            ConfirmedPlaybackState::Idle | ConfirmedPlaybackState::ExternalPlayback
+        )
 }
 
 /// 播放结果的书面说法：把枚举换成维护者能直接读的中文，并带上失败原因。
@@ -550,7 +565,29 @@ fn playback_search_failure(error: PlayerSearchClientError) -> PlaybackSearchFail
 
 #[cfg(test)]
 mod tests {
-    use super::{automatic_advance_allowed, immediate_playback_evidence};
+    use super::{
+        automatic_advance_allowed, automatic_advance_state_is_current, immediate_playback_evidence,
+    };
+
+    #[test]
+    fn old_automatic_advance_cannot_replace_a_new_manual_start() {
+        use super::{ConfirmedPlaybackState, PlaybackRuntimeState};
+        use crate::features::playback::ActivePlaybackRequest;
+
+        let mut state = PlaybackRuntimeState::default();
+        assert!(automatic_advance_state_is_current(&state)); // A 结束，监控准备入队。
+        state.active_request = Some(ActivePlaybackRequest::default());
+        for new_state in [
+            ConfirmedPlaybackState::Starting,
+            ConfirmedPlaybackState::RequestedSongPlaying,
+        ] {
+            state.state = new_state;
+            assert!(!automatic_advance_state_is_current(&state)); // 手动 B 先执行，不可切到 C。
+        }
+        state.active_request = None;
+        state.state = ConfirmedPlaybackState::ExternalPlayback;
+        assert!(automatic_advance_state_is_current(&state));
+    }
     use crate::config::LiveConfigs;
     use crate::features::playback::PlaybackCommand;
 

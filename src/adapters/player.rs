@@ -43,6 +43,41 @@ impl PlayerRuntimeBackend {
     }
 
     fn dispatch(&self, control: PlayerControl) -> Result<String> {
+        self.submit_control(control).map(|(response, _)| response)
+    }
+
+    fn dispatch_start(&self, control: PlayerControl) -> Result<PlayerStatus> {
+        let (_, started) = self.submit_control(control)?;
+        let started = started.ok_or_else(|| anyhow!("播放器未返回已接受的起播会话"))?;
+        let failure = started.failure;
+        Ok(PlayerStatus {
+            volume: i64::from(started.volume),
+            current_track: started.track,
+            runtime_identity: started.runtime_identity,
+            session_id: started
+                .session_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            generation: started.generation,
+            last_end_cause: started
+                .last_end_cause
+                .map(super::native_playback::end_cause_name)
+                .unwrap_or_default()
+                .to_owned(),
+            failure_retryable: failure.as_ref().is_some_and(|failure| failure.retryable),
+            failure_code: failure
+                .as_ref()
+                .map(|failure| failure.code.clone())
+                .unwrap_or_default(),
+            failure_message: failure.map(|failure| failure.message).unwrap_or_default(),
+            ..PlayerStatus::default()
+        })
+    }
+
+    fn submit_control(
+        &self,
+        control: PlayerControl,
+    ) -> Result<(String, Option<Box<miliastra_playback::PlaybackSnapshot>>)> {
         let operation_id = self
             .operation_ids
             .allocate()
@@ -57,7 +92,8 @@ impl PlayerRuntimeBackend {
                 anyhow!("等待播放器控制结果失败: {error}")
             })?;
         match result.outcome {
-            ControlDispatchOutcome::Acknowledged { response } => Ok(response),
+            ControlDispatchOutcome::Acknowledged { response } => Ok((response, None)),
+            ControlDispatchOutcome::PlayStarted(started) => Ok((String::new(), Some(started))),
             ControlDispatchOutcome::Rejected { reason, code } => {
                 Err(anyhow::Error::new(PlayerControlFailure { code, reason }))
             }
@@ -134,13 +170,17 @@ impl MusicPlayerBackend for PlayerRuntimeBackend {
         })
     }
 
-    fn play(&self, track: &PlayableTrack, requested: bool) -> Result<String> {
-        self.dispatch(PlayerControl::Play(track.clone(), requested))
+    fn play(&self, track: &PlayableTrack, requested: bool) -> Result<PlayerStatus> {
+        self.dispatch_start(PlayerControl::Play(track.clone(), requested))
     }
 
     /// 恢复播放：把起始位置（秒）透传给播放器运行时（内置引擎从该进度续播）。
-    fn play_restored(&self, track: &PlayableTrack, seek_seconds: Option<f64>) -> Result<String> {
-        self.dispatch(PlayerControl::PlayRestored(track.clone(), seek_seconds))
+    fn play_restored(
+        &self,
+        track: &PlayableTrack,
+        seek_seconds: Option<f64>,
+    ) -> Result<PlayerStatus> {
+        self.dispatch_start(PlayerControl::PlayRestored(track.clone(), seek_seconds))
     }
 
     /// 歌曲级不可播放；登录/请求错误单独分类，限流和超时保留重试语义。
@@ -379,6 +419,68 @@ mod tests {
             assert!(!backend.is_track_unavailable_error(&error));
             runtime.shutdown().unwrap();
         }
+    }
+
+    #[test]
+    fn play_ack_returns_new_session_while_status_cache_still_reports_old_same_track() {
+        struct ExactStartPort;
+        impl PlayerControlPort for ExactStartPort {
+            fn dispatch(&mut self, control: &PlayerControl) -> ControlDispatch {
+                let (PlayerControl::Play(track, _) | PlayerControl::PlayRestored(track, _)) =
+                    control
+                else {
+                    panic!("expected play control");
+                };
+                let started = miliastra_playback::PlaybackSnapshot {
+                    runtime_identity: "test-runtime".into(),
+                    generation: 2,
+                    session_id: Some(uuid::Uuid::from_u128(2)),
+                    state: miliastra_playback::EngineState::Loading,
+                    track: Some(track.clone()),
+                    position_seconds: None,
+                    duration_seconds: None,
+                    lyric_line_text: None,
+                    volume: 64,
+                    last_end_cause: None,
+                    end_behavior: None,
+                    failure: None,
+                };
+                ControlDispatch::deferred(move || {
+                    ControlDispatchOutcome::PlayStarted(Box::new(started))
+                })
+            }
+        }
+        let track = crate::features::playback::test_track(
+            "miliastra://track/qqmusic/test-track",
+            "Test song - Test artist",
+        );
+        let mut stale = RawPlayerSample::new(track.clone(), TransportState::Stopped);
+        stale.runtime.runtime_identity = "test-runtime".into();
+        stale.runtime.session_id = uuid::Uuid::from_u128(1).to_string();
+        stale.runtime.generation = 1;
+        stale.runtime.failure_code = "track_unavailable".into();
+        let runtime = PlayerRuntime::start(
+            ConstantObservationPort { sample: stale },
+            ExactStartPort,
+            EmptySearchPort,
+            PlayerRuntimeConfig::default(),
+        )
+        .unwrap();
+        let backend = PlayerRuntimeBackend::new(runtime.handle());
+        assert_eq!(backend.status().unwrap().generation, 1);
+        for receipt in [
+            backend.play(&track, true),
+            backend.play_restored(&track, Some(3.0)),
+        ] {
+            let receipt = receipt.unwrap();
+            assert_eq!(receipt.current_track.as_ref(), Some(&track));
+            assert_eq!(receipt.generation, 2);
+            assert_eq!(receipt.session_id, uuid::Uuid::from_u128(2).to_string());
+            assert_eq!(receipt.volume, 64);
+            assert!(receipt.failure_code.is_empty());
+        }
+        assert_eq!(backend.status().unwrap().failure_code, "track_unavailable");
+        runtime.shutdown().unwrap();
     }
 
     #[test]

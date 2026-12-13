@@ -55,7 +55,6 @@ pub(crate) struct MonitorQueueItem {
     pub(crate) id: u64,
     pub(crate) keyword: String,
     pub(crate) source: String,
-    pub(crate) prefer_accompaniment: bool,
     pub(crate) friend_username: String,
     pub(crate) requester: String,
 }
@@ -540,7 +539,6 @@ impl BusinessStateSink for MonitorShared {
                     id: item.id,
                     keyword: item.keyword,
                     source: item.source,
-                    prefer_accompaniment: item.prefer_accompaniment,
                     friend_username: item.friend_username,
                     requester: item.requester,
                 })
@@ -772,9 +770,8 @@ mod tests {
         let monitor = MonitorShared::new(20);
         monitor.publish(MonitorEvent::Queue(vec![MonitorQueueItem {
             id: 9,
-            keyword: "晴天".to_string(),
+            keyword: "fixture-song".to_string(),
             source: "qqmusic".to_string(),
-            prefer_accompaniment: false,
             friend_username: String::new(),
             requester: String::new(),
         }]));
@@ -805,7 +802,16 @@ mod tests {
 
         let snapshot = monitor.snapshot();
         assert_eq!(snapshot.queue.len(), 1);
-        assert_eq!(snapshot.queue[0].id, 9);
+        assert_eq!(
+            serde_json::to_value(&snapshot.queue[0]).unwrap(),
+            serde_json::json!({
+                "id": 9,
+                "keyword": "fixture-song",
+                "source": "qqmusic",
+                "friendUsername": "",
+                "requester": "",
+            })
+        );
         assert_eq!(snapshot.chat_listener.mode, "二级");
         assert_eq!(snapshot.chat_listener.pending_mode, "一级");
         assert!(snapshot.operational.scanner_paused);

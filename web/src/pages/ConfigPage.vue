@@ -58,7 +58,7 @@
         class="config-message"
         style="margin-bottom:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap"
       >
-        <span>画布、模板区域、阈值等完整视觉参数在「视觉档案」页集中编辑；这里只改档案名称等基础字段。</span>
+        <span>档案名称、画布、模板区域和阈值等视觉参数，请在「视觉档案」页编辑。</span>
         <button class="btn small" type="button" @click="openVisual">打开视觉档案</button>
       </div>
 
@@ -80,7 +80,7 @@
               type="button"
               class="btn"
               :disabled="busy || !activeSection"
-              title="按 schema 默认值重建当前段（仅填入表单，仍需保存）"
+              :title="activeSectionHasVisualFields ? '只恢复本段普通设置的默认值（不改视觉参数，仍需保存）' : '按 schema 默认值重建当前段（仅填入表单，仍需保存）'"
               @click="restoreSectionDefaults"
             >
               恢复本段默认
@@ -182,6 +182,7 @@ const {
   sections,
   activeSection,
   showVisualHint,
+  activeSectionHasVisualFields,
   visibleFields,
   groups,
   domains,

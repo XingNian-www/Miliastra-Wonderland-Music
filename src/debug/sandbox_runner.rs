@@ -60,13 +60,12 @@ impl PlaybackAction {
 pub(crate) type PlaybackController =
     Arc<dyn Fn(PlaybackAction) -> Result<(), String> + Send + Sync>;
 
-/// 一次点歌请求的**最小**载荷：关键词、音源、是否偏好伴奏。
+/// 一次点歌请求的**最小**载荷：关键词和音源。
 /// 去重、排队、点歌人归属等业务规则全部留在应用侧，沙盒不复制也不绕过。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SongRequest {
     pub keyword: String,
     pub source: String,
-    pub prefer_accompaniment: bool,
 }
 
 pub(crate) type SongRequester = Arc<dyn Fn(SongRequest) -> Result<(), String> + Send + Sync>;
@@ -108,14 +107,9 @@ impl AtomicCommand {
     /// 把点歌命令映射成载荷；非点歌命令返回 None。
     pub(crate) fn song_request_payload(&self) -> Option<SongRequest> {
         match self {
-            Self::RequestSong {
-                keyword,
-                source,
-                prefer_accompaniment,
-            } => Some(SongRequest {
+            Self::RequestSong { keyword, source } => Some(SongRequest {
                 keyword: keyword.clone(),
                 source: source.clone(),
-                prefer_accompaniment: *prefer_accompaniment,
             }),
             _ => None,
         }
@@ -2067,7 +2061,6 @@ mod read_only_tests {
             RequestSong {
                 keyword: "晴天".into(),
                 source: String::new(),
-                prefer_accompaniment: false,
             },
             ChatSend {
                 text: "@歌单".into(),
@@ -3153,7 +3146,7 @@ mod tests {
         assert!(store.runs().unwrap().is_empty(), "被拒绝时不应留下运行");
     }
 
-    /// 点歌是业务原子命令：关键词、音源、伴奏偏好必须**原样**交给适配层。
+    /// 点歌是业务原子命令：关键词和音源必须**原样**交给适配层。
     /// 沙盒不替应用做去重、不改写音源、也不伪造截图充数。
     #[test]
     fn song_request_is_audited_and_forwards_exact_payload() {
@@ -3165,9 +3158,8 @@ mod tests {
                 description: String::new(),
                 commands: vec![
                     AtomicCommand::RequestSong {
-                        keyword: "千本桜".into(),
+                        keyword: "测试曲 伴奏".into(),
                         source: "kugou".into(),
-                        prefer_accompaniment: true,
                     },
                     AtomicCommand::PlaybackPause,
                 ],
@@ -3181,9 +3173,8 @@ mod tests {
         assert_eq!(
             runner.executor.song_requests,
             vec![SongRequest {
-                keyword: "千本桜".into(),
+                keyword: "测试曲 伴奏".into(),
                 source: "kugou".into(),
-                prefer_accompaniment: true,
             }],
             "载荷必须原样透传，不能在沙盒里被改写"
         );
@@ -3216,7 +3207,6 @@ mod tests {
                 commands: vec![AtomicCommand::RequestSong {
                     keyword: "任意".into(),
                     source: String::new(),
-                    prefer_accompaniment: false,
                 }],
                 capture_after_each: false,
             })

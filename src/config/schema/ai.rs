@@ -129,7 +129,7 @@ pub(super) fn song_ai_section() -> Vec<ConfigFieldSchema> {
             "candidate_pick_prompt",
             "选歌提示词",
             FieldKind::Text,
-            "从候选中选歌的模板；可使用 {{request}}、{{preferAccompaniment}}、{{preferAccompanimentInstruction}}、{{candidates}}",
+            "从候选中选歌的模板；可使用 {{request}}、{{candidates}}",
         ),
     ]
 }

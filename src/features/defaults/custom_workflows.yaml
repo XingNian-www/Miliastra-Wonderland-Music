@@ -17,6 +17,7 @@ templates: {}
 # ensure_primary 固定返回一级；return_primary 按当前监听模式自动返回一级或二级当前大厅
 # wait_template_absent 默认在模板消失后继续等待像素稳定；可在步骤上设置 stable_after_absent: false 关闭
 # wait_stable 会等待 region 内像素变化稳定，适合点击后等待面板动画结束
+# click_template / click_text 可加 order_by（score/horizontal/vertical/area）和 index（0 起，负数从末尾数）选择第几个命中
 # 支持变量：{{username}}、{{args}}、{{arg1}}、{{arg2}}、{{command}}、{{workflow}}、{{message_type}}
 # send_friend_message 默认发送给触发命令的好友，也可以用 target 指定好友名
 # confirm_message_types 控制确认命令来源：[blue] 为大厅，[pink] 为好友私聊，留空表示不限

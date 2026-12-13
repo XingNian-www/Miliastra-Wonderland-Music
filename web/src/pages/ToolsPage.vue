@@ -156,9 +156,8 @@
             </div>
             <div class="tools-field">
               <label class="tools-field-label" for="tools-ai-keyword">AI 候选诊断关键词</label>
-              <div class="tools-ai-row">
+              <div class="tools-grid-row">
                 <input id="tools-ai-keyword" v-model="aiKeyword" placeholder="关键词" />
-                <label class="tools-check"><input v-model="aiAccompaniment" type="checkbox" />优先伴奏</label>
                 <button class="btn" :disabled="tracking" @click="aiPreview">AI 诊断</button>
               </div>
             </div>
@@ -278,7 +277,6 @@ const captureRounds = ref(3)
 const changeSamples = ref(10)
 const benchmarkRounds = ref(3)
 const aiKeyword = ref('')
-const aiAccompaniment = ref(false)
 
 const screenshotBusy = ref(false)
 const screenshotUrl = ref('')
@@ -438,10 +436,7 @@ function sendKey() {
 
 function aiPreview() {
   if (!requireValue(aiKeyword.value, '请输入 AI 候选诊断关键词')) return
-  runTool('/tools/ai-preview', {
-    keyword: aiKeyword.value,
-    preferAccompaniment: aiAccompaniment.value ? '1' : '',
-  })
+  runTool('/tools/ai-preview', { keyword: aiKeyword.value })
 }
 
 async function openScreenshot() {

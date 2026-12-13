@@ -261,7 +261,6 @@ impl ExternalPlaybackTracker {
 pub(crate) struct PlaybackRequest {
     pub(crate) keyword: String,
     pub(crate) source: String,
-    pub(crate) prefer_accompaniment: bool,
     pub(crate) track: Option<PlayableTrack>,
     pub(crate) requester: String,
     pub(crate) navigation: PlaybackNavigation,
@@ -570,7 +569,6 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
                 previous.keyword.clone()
             },
             source: previous.source.clone(),
-            prefer_accompaniment: previous.prefer_accompaniment,
             track: Some(track),
             requester: previous.requester.clone(),
             navigation: PlaybackNavigation::Previous,
@@ -623,7 +621,6 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
             request: ActivePlaybackRequest {
                 keyword: request.keyword.clone(),
                 source: request.source.clone(),
-                prefer_accompaniment: request.prefer_accompaniment,
                 track: request.track.clone(),
                 song: String::new(),
                 title: String::new(),
@@ -1673,7 +1670,6 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
         let active_request = ActivePlaybackRequest {
             keyword: request.keyword.clone(),
             source: request.source.clone(),
-            prefer_accompaniment: request.prefer_accompaniment,
             track: Some(confirmed_track.clone()),
             song: format!("{}{}", status.name, status.singer),
             title: status.name.trim().to_string(),
@@ -1783,7 +1779,6 @@ impl<B: MusicPlayerBackend, S: PlaybackStatePort> PlayerController<B, S> {
             title,
             artist,
             source: request.source.clone(),
-            prefer_accompaniment: request.prefer_accompaniment,
         };
         self.playback_state.record_song_dedup(candidate)
     }
@@ -2098,7 +2093,6 @@ fn playback_request_from_active(active_request: &ActivePlaybackRequest) -> Playb
     PlaybackRequest {
         keyword: active_request.keyword.clone(),
         source: active_request.source.clone(),
-        prefer_accompaniment: active_request.prefer_accompaniment,
         track: active_request.track.clone(),
         requester: active_request.requester.clone(),
         navigation: PlaybackNavigation::Restore,
@@ -2156,7 +2150,6 @@ fn request_dedup_candidate(request: &PlaybackRequest) -> Option<SongDedupCandida
         title,
         artist,
         source: request.source.clone(),
-        prefer_accompaniment: request.prefer_accompaniment,
     })
 }
 
@@ -2706,7 +2699,6 @@ mod tests {
         PlaybackRequest {
             keyword: keyword.to_string(),
             source: "qqmusic".to_string(),
-            prefer_accompaniment: false,
             track: Some(test_track(uri, keyword)),
             requester: String::new(),
             navigation: PlaybackNavigation::Normal,
@@ -2904,7 +2896,6 @@ mod tests {
         ActivePlaybackRequest {
             keyword: "目标".to_string(),
             source: "qqmusic".to_string(),
-            prefer_accompaniment: false,
             track: Some(track.clone()),
             song: "目标歌手".to_string(),
             title: "目标".to_string(),

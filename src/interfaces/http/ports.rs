@@ -96,7 +96,6 @@ pub(crate) trait HttpCommandPort: Send + Sync {
         &self,
         keyword: String,
         source: String,
-        prefer_accompaniment: bool,
         ai_assisted: bool,
     ) -> Result<String, HttpCommandError>;
     fn play_track(&self, request: PlayTrackRequest) -> Result<String, HttpCommandError>;

@@ -79,8 +79,8 @@ export function monitor() {
       capturedAtMs: 1795000000000,
     },
     queue: [
-      { id: 1, keyword: DEMO.title, source: 'qqmusic', preferAccompaniment: false, friendUsername: '', requester: DEMO.player },
-      { id: 2, keyword: DEMO.other, source: 'netease', preferAccompaniment: false, friendUsername: DEMO.friend, requester: DEMO.friend },
+      { id: 1, keyword: DEMO.title, source: 'qqmusic', friendUsername: '', requester: DEMO.player },
+      { id: 2, keyword: DEMO.other, source: 'netease', friendUsername: DEMO.friend, requester: DEMO.friend },
     ],
     commands: [`@点歌 ${DEMO.title}`, '@状态', `@点歌 ${DEMO.other}`],
     status: '运行中',
@@ -272,7 +272,6 @@ export function runtimeState() {
       activeRequest: {
         keyword: DEMO.title,
         source: 'qqmusic',
-        preferAccompaniment: false,
         track: {
           trackRef: { key: { provider: 'qqmusic', id: '0039MnYb0qxYhV' }, resolverLocator: 'qqmusic:v2:0039MnYb0qxYhV' },
           metadata: { title: DEMO.title, artists: [DEMO.artist], album: DEMO.album, durationMs: 269000 },
@@ -329,7 +328,6 @@ export function queue() {
       id: 1,
       keyword: DEMO.title,
       source: 'qqmusic',
-      preferAccompaniment: false,
       aiOriginalText: '',
       track: {
         trackRef: { key: { provider: 'qqmusic', id: '0039MnYb0qxYhV' }, resolverLocator: 'qqmusic:v2:0039MnYb0qxYhV' },
@@ -345,7 +343,6 @@ export function queue() {
       id: 2,
       keyword: DEMO.other,
       source: 'netease',
-      preferAccompaniment: true,
       aiOriginalText: '想听点安静的',
       friendUsername: DEMO.friend,
       requester: DEMO.friend,

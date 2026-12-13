@@ -90,7 +90,6 @@ pub(crate) struct SongCommand {
     pub(crate) keyword: String,
     pub(crate) source: SongSource,
     pub(crate) prefix: String,
-    pub(crate) prefer_accompaniment: bool,
     pub(crate) ai_assisted: bool,
     pub(crate) friend_username: String,
 }
@@ -177,10 +176,9 @@ impl SongCommand {
 
     pub(crate) fn lock_key(&self) -> String {
         format!(
-            "song:{}:{}:{}:{}",
+            "song:{}:{}:{}",
             command_identity(&self.friend_username),
             self.source.as_str(),
-            if self.prefer_accompaniment { 1 } else { 0 },
             command_identity(&self.keyword)
         )
     }
@@ -257,14 +255,7 @@ fn parse_with_source(
     source: SongSource,
     ai_assisted: bool,
 ) -> Option<SongCommand> {
-    let raw_keyword = argument.trim();
-    let prefer_accompaniment = raw_keyword.contains("伴奏");
-    let keyword = raw_keyword
-        .replace("伴奏", "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let keyword = keyword.trim().to_string();
+    let keyword = argument.split_whitespace().collect::<Vec<_>>().join(" ");
     if keyword.is_empty() {
         return None;
     }
@@ -272,7 +263,6 @@ fn parse_with_source(
         keyword,
         source,
         prefix: prefix.to_string(),
-        prefer_accompaniment,
         ai_assisted,
         friend_username: String::new(),
     })
@@ -362,15 +352,33 @@ mod tests {
             SongSource::QqMusic
         );
         assert_eq!(
-            parse_friend_command("ai点歌晴天伴奏", "friend")
+            parse_friend_command("ai点歌示例曲目", "friend")
                 .unwrap()
                 .permission_id(),
             "@AI点歌"
         );
-        assert!(
-            parse_friend_command("ai点歌晴天伴奏", "friend")
+    }
+
+    #[test]
+    fn accompaniment_text_is_part_of_the_literal_keyword() {
+        let friend = parse_friend_command("ai点歌示例伴奏曲", "friend").unwrap();
+        assert_eq!(friend.keyword, "示例伴奏曲");
+        assert_ne!(
+            friend.lock_key(),
+            parse_friend_command("ai点歌示例曲", "friend")
                 .unwrap()
-                .prefer_accompaniment
+                .lock_key()
+        );
+        assert_eq!(
+            parse_hall_syntax("点歌：示例曲 伴奏")
+                .unwrap()
+                .command
+                .keyword,
+            "示例曲 伴奏"
+        );
+        assert_eq!(
+            parse_hall_syntax("点歌伴奏").unwrap().command.keyword,
+            "伴奏"
         );
     }
 

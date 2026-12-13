@@ -1304,7 +1304,6 @@ mod tests {
         let request = ActivePlaybackRequest {
             keyword: "song".to_owned(),
             source: "qqmusic".to_owned(),
-            prefer_accompaniment: false,
             track: None,
             song: String::new(),
             title: String::new(),
@@ -1812,7 +1811,6 @@ mod tests {
             title: "热更新歌曲".to_string(),
             artist: "歌手A".to_string(),
             source: "qqmusic".to_string(),
-            prefer_accompaniment: false,
         };
         assert!(!service.song_dedup_limited(&candidate));
         // 热更新共享值：启用去重、窗口 3600s、最多 1 次。

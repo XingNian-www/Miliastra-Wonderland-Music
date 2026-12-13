@@ -163,11 +163,10 @@ impl SongRequestPort for AppServicesPort<'_> {
         &self,
         keyword: &str,
         source: &str,
-        prefer_accompaniment: bool,
     ) -> std::result::Result<Option<PickedCandidate>, SongSearchFailure> {
         self.playback
             .player_search
-            .search_and_pick(keyword, source, prefer_accompaniment)
+            .search_and_pick(keyword, source)
             .map_err(song_search_failure)
     }
 

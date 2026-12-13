@@ -223,7 +223,7 @@ impl RequestStateStore {
         let Some((stored_version, text)) = Self::read_snapshot_row(connection)? else {
             return Ok(RequestStateSnapshot::default());
         };
-        let value: serde_json::Value = serde_json::from_str(&text)
+        let mut value: serde_json::Value = serde_json::from_str(&text)
             .with_context(|| format!("解析请求状态快照失败: {}", path.display()))?;
         let schema_version = value
             .get("schemaVersion")
@@ -240,6 +240,29 @@ impl RequestStateStore {
                 "请求状态数据库 schema_version 列与快照内容不一致: {}",
                 path.display()
             );
+        }
+        // 旧版同一 schema 把已移除的偏好写入队列、活动项与历史项；保留严格校验其余字段。
+        let drop_legacy_field = |item: &mut serde_json::Value| {
+            if let Some(item) = item.as_object_mut() {
+                item.remove("preferAccompaniment");
+            }
+        };
+        if let Some(queue) = value
+            .get_mut("queue")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            queue.iter_mut().for_each(drop_legacy_field);
+        }
+        if let Some(playback) = value.get_mut("playback") {
+            if let Some(active) = playback.get_mut("activeRequest") {
+                drop_legacy_field(active);
+            }
+            if let Some(previous) = playback
+                .get_mut("previousRequests")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                previous.iter_mut().for_each(drop_legacy_field);
+            }
         }
         let snapshot: RequestStateSnapshot = serde_json::from_value(value)
             .with_context(|| format!("解析请求状态快照失败: {}", path.display()))?;
@@ -929,7 +952,6 @@ pub enum ObservationReliability {
 pub struct ActivePlaybackRequest {
     pub keyword: String,
     pub source: String,
-    pub prefer_accompaniment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<PlayableTrack>,
     pub song: String,
@@ -1127,7 +1149,6 @@ impl PlaybackRuntimeState {
                 )
             },
             source: track.track_ref.key.provider.to_string(),
-            prefer_accompaniment: false,
             track: Some(track),
             song: format!("{}{}", observation.title, observation.artist),
             title: observation.title,
@@ -2326,6 +2347,47 @@ mod tests {
         assert!(restored.snapshot.session_binding.is_none());
         assert_eq!(restored.snapshot.handled_terminal_outcomes.len(), 1);
 
+        remove_request_state_path(state_path);
+    }
+
+    #[test]
+    fn previous_version_queue_and_playback_survive_removed_preference() {
+        let state_path = temp_request_state_path("legacy-preference");
+        let mut state = RequestStateSnapshot::default();
+        state.queue.push(QueueItem {
+            id: 1,
+            keyword: "示例曲".into(),
+            ..QueueItem::default()
+        });
+        state.next_queue_item_id = 2;
+        let request = ActivePlaybackRequest {
+            track: Some(test_track(
+                "miliastra://track/qqmusic/test-1",
+                "示例曲 - 示例歌手",
+            )),
+            ..ActivePlaybackRequest::default()
+        };
+        state.playback.active_request = Some(request.clone());
+        state.playback.previous_requests.push(request);
+        let mut json = serde_json::to_value(state).unwrap();
+        json["queue"][0]["preferAccompaniment"] = true.into();
+        json["playback"]["activeRequest"]["preferAccompaniment"] = false.into();
+        json["playback"]["previousRequests"][0]["preferAccompaniment"] = true.into();
+        write_snapshot_blob(&state_path, &json);
+        let store =
+            RequestStateStore::load(state_path.clone(), crate::test_support::test_state_store())
+                .unwrap();
+        let guard = store.lock().unwrap();
+        assert_eq!(guard.queue_snapshot().1[0].keyword, "示例曲");
+        assert!(guard.snapshot.playback.active_request.is_some());
+        assert_eq!(guard.snapshot.playback.previous_requests.len(), 1);
+        assert!(
+            !serde_json::to_string(&guard.snapshot)
+                .unwrap()
+                .contains("preferAccompaniment")
+        );
+        drop(guard);
+        drop(store);
         remove_request_state_path(state_path);
     }
 

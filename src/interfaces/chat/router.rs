@@ -1755,6 +1755,8 @@ mod tests {
                         wait_ms: None,
                         hold_seconds_arg: None,
                         stable_after_absent: None,
+                        order_by: None,
+                        index: None,
                     }],
                     success_message: String::new(),
                 }],

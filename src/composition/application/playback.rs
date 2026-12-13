@@ -340,13 +340,12 @@ impl PlaybackExecutionPort for AppServicesPort<'_> {
         &mut self,
         keyword: &str,
         source: &str,
-        prefer_accompaniment: bool,
     ) -> std::result::Result<Option<PickedCandidate>, PlaybackSearchFailure> {
         // 搜索层已经把「选中项 + 候选列表 + 展示文案」放在同一个结构里，
         // 这里不再拆开重组：播放侧直接复用，换源与 `@N` 重选读到的是同一份快照。
         self.playback
             .player_search
-            .search_and_pick(keyword, source, prefer_accompaniment)
+            .search_and_pick(keyword, source)
             .map_err(playback_search_failure)
     }
 

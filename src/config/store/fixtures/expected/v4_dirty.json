@@ -1399,7 +1399,7 @@
       }
     },
     "song_ai": {
-      "candidate_pick_prompt": "任务：从播放器搜索候选中选出最适合用户点歌的一首。\n只返回 JSON，不要解释、不要注释、不要 Markdown 代码块。\n必须输出结构：{\"index\":number,\"score\":number,\"reason\":string}。\nindex 必须是候选列表中的整数索引，不能编造，不能改写。\n歌名和歌手以字面匹配为主：用户输入的每个关键词应在候选标题中找到对应文字（允许大小写、空格、标点差异）。\n翻译名、别名、罗马音可作为补充匹配，但优先级低于字面匹配。\n不要仅凭语义相近就选择字面完全不同的歌名或歌手。\n优先原唱、正式版、清晰标题。\n避开翻唱、DJ、钢琴版、纯音乐、Live、片段、伴奏，除非用户明确要求。\n伴奏标记包括但不限于：伴奏、伴唱、纯伴奏、纯伴唱、Inst.、Instrumental、Karaoke、KTV、消音、minus one，看到这些标记视为伴奏版。\n{{preferAccompanimentInstruction}}\n不要因为平台偏好压过歌名和歌手的匹配度。\nscore 范围 0 到 1，reason 简短说明选择原因。\n用户点歌：{{request}}\n候选列表：{{candidates}}",
+      "candidate_pick_prompt": "任务：从播放器搜索候选中选出最适合用户点歌的一首。\n只返回 JSON，不要解释、不要注释、不要 Markdown 代码块。\n必须输出结构：{\"index\":number,\"score\":number,\"reason\":string}。\nindex 必须是候选列表中的整数索引，不能编造，不能改写。\n歌名和歌手以字面匹配为主：用户输入的每个关键词应在候选标题中找到对应文字（允许大小写、空格、标点差异）。\n翻译名、别名、罗马音可作为补充匹配，但优先级低于字面匹配。\n不要仅凭语义相近就选择字面完全不同的歌名或歌手。\n优先原唱、正式版、清晰标题。\n避开翻唱、DJ、钢琴版、纯音乐、Live、片段，除非用户明确要求。\n不要因为平台偏好压过歌名和歌手的匹配度。\nscore 范围 0 到 1，reason 简短说明选择原因。\n用户点歌：{{request}}\n候选列表：{{candidates}}",
       "local_recommend": true,
       "local_recommend_min_score": 0.6,
       "match_prompt": "任务：判断用户点歌文字和平台返回歌曲是否同一首。\n只返回 JSON，不要解释、不要注释、不要 Markdown 代码块。\n必须输出结构：{\"match\":boolean,\"decision\":\"match\"|\"no_match\",\"score\":number,\"reason\":string}。\nscore 范围 0 到 1。所有字段必须存在。\n允许：1-2处错别字/OCR误读、漏字/多字、大小写/空格/标点差异、歌手别名、日文歌中文译名/罗马音/假名汉字差异、版本后缀。\n不要只因歌手相同就判同一首；歌名明显不同必须 no_match。\n如果基本确定同一首，decision=match；不确定或明显不同，decision=no_match。\ndecision=match 时 match=true；decision=no_match 时 match=false。\n示例：{\"match\":false,\"decision\":\"no_match\",\"score\":0.12,\"reason\":\"歌名不同\"}\n用户点歌：{{request}}\n平台歌名：{{songName}}\n平台歌手：{{songSinger}}",

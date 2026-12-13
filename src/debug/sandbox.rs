@@ -70,8 +70,6 @@ pub(crate) enum AtomicCommand {
         keyword: String,
         #[serde(default)]
         source: String,
-        #[serde(default)]
-        prefer_accompaniment: bool,
     },
     /// 聊天发送：提交一次游戏内聊天，由应用自己的控制台聊天入队逻辑处理。
     /// 默认沿用应用控制台前缀；显式传空前缀即表示"不带前缀"，两种需求都表达得出来。
@@ -289,14 +287,18 @@ mod tests {
     #[test]
     fn request_song_wire_shape_and_keyword_validation() {
         let parse = |json: &str| serde_json::from_str::<AtomicCommand>(json).unwrap();
+        let command = parse(r#"{"request_song":{"keyword":"伴奏"}}"#);
         assert_eq!(
-            parse(r#"{"request_song":{"keyword":"a"}}"#),
+            command,
             AtomicCommand::RequestSong {
-                keyword: "a".into(),
+                keyword: "伴奏".into(),
                 source: String::new(),
-                prefer_accompaniment: false,
             },
-            "source 与 prefer_accompaniment 必须可省略"
+            "source 必须可省略"
+        );
+        assert_eq!(
+            serde_json::to_value(command).unwrap(),
+            serde_json::json!({"request_song": {"keyword": "伴奏", "source": ""}})
         );
         let task = |keyword: &str| SandboxTask {
             id: "song".into(),
@@ -305,7 +307,6 @@ mod tests {
             commands: vec![AtomicCommand::RequestSong {
                 keyword: keyword.into(),
                 source: String::new(),
-                prefer_accompaniment: false,
             }],
             capture_after_each: false,
         };

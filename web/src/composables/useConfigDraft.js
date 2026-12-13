@@ -12,6 +12,7 @@ import {
   fieldSegments,
   hasFieldDefault,
   isSecretField,
+  rebuildSectionDefaults,
   secretClearValue,
   setNested,
 } from '../util/configSchema.js'
@@ -119,32 +120,10 @@ export function useConfigDraft(sections, activeSection) {
     return true
   }
 
-  /**
-   * 整段按 schema 默认值重建（仍只写草稿）。
-   * 跳过三类字段：bootstrap（config.yaml 提供）、secret（整段重建不能顺手清空已保存密钥，
-   * 清密钥只能走单字段的「清除 / 恢复默认」）、父级对象本身是 null 的子字段
-   * （父对象整体关闭时不重建子项）。
-   */
-  function restoreSectionDefaults(fields) {
-    const section = activeSection.value
-    if (!section) return
-    const rebuilt = {}
-    for (const field of fields || section.fields || []) {
-      if (field.source === 'bootstrap') continue
-      if (fieldSegments(field).length === 0) continue
-      const type = field.kind ? field.kind.type : 'string'
-      if (type === 'secret') continue
-      const segments = fieldSegments(field)
-      if (segments.length > 1) {
-        const parentPath = `${section.name}.${segments.slice(0, -1).join('.')}`
-        const parentField = (section.fields || []).find((item) => item.path === parentPath)
-        if (parentField && parentField.default == null) continue
-        const parentValue = nestedGet(rebuilt, segments.slice(0, -1).join('.'))
-        if (parentValue === null) continue
-      }
-      setNested(rebuilt, segments, field.default == null ? null : deepClone(field.default))
-    }
-    draft[section.name] = rebuilt
+  /** 使用原始 schema 找出不可由普通表单重设的视觉字段；仍只写草稿。 */
+  function restoreSectionDefaults(section) {
+    if (!section || section.name !== activeSection.value?.name) return
+    draft[section.name] = rebuildSectionDefaults(section, draft[section.name])
     markDirty(section.name)
     localErrors.value = {}
   }

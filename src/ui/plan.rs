@@ -34,6 +34,26 @@ pub enum WorkflowMouseButton {
     Right,
 }
 
+/// 多个识别结果里选哪一个：与 MaaFramework 的 `order_by` / `index` 同形。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkflowOrderBy {
+    /// 置信度从高到低。
+    Score,
+    /// 从左到右，同列从上到下。
+    Horizontal,
+    /// 从上到下，同行从左到右。
+    Vertical,
+    /// 命中区域面积从大到小。
+    Area,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkflowHitSelector {
+    pub order_by: WorkflowOrderBy,
+    /// 0 表示排序后的第一个；负数按 Python 规则从末尾数。
+    pub index: i64,
+}
+
 /// 业务模块拥有的流程只能请求这些机械 UI 操作。
 /// UI 运行时负责执行语义，不读取业务模块配置。
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +99,8 @@ pub enum WorkflowOperation {
         timeout_ms: u64,
         poll_ms: u64,
         offset: WorkflowPoint,
+        /// 为 `None` 时保持原有行为：选置信度最高的单个命中。
+        selector: Option<WorkflowHitSelector>,
     },
     WaitTemplateAbsent {
         template: PathBuf,
@@ -105,6 +127,8 @@ pub enum WorkflowOperation {
         timeout_ms: u64,
         poll_ms: u64,
         offset: WorkflowPoint,
+        /// 为 `None` 时保持原有行为：精确命中优先，否则第一个包含命中。
+        selector: Option<WorkflowHitSelector>,
     },
     PasteText {
         text: String,

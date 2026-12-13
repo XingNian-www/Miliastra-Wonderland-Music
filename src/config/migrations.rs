@@ -179,6 +179,12 @@ const STEPS: &[MigrationStep] = &[
         scope: StepScope::EveryOpen,
         apply: migrate_answer_prompt,
     },
+    MigrationStep {
+        id: "candidate_pick_prompt_replace_legacy_default",
+        label: "更新旧版内置选歌提示词",
+        scope: StepScope::EveryOpen,
+        apply: migrate_candidate_pick_prompt,
+    },
 ];
 
 /// 一步迁移：只改内存里的段，不碰数据库；失败由调用方丢弃整笔事务。
@@ -460,6 +466,23 @@ fn rewrite_renamed_template_paths(sections: &mut Sections) {
         log::warn!("配置迁移 v3→v4：模板路径「{raw}」指向已删除文件，已改写为「{replaced}」");
         *value = Value::String(replaced);
     }
+}
+
+/// 只更新逐字相同的旧内置选歌提示词，不改写任何自定义文案。
+fn migrate_candidate_pick_prompt(sections: &mut Sections) -> Result<()> {
+    use crate::features::song_request::SongAiConfig;
+
+    if let Some(prompt) = sections
+        .get_mut("song_ai")
+        .and_then(Value::as_object_mut)
+        .and_then(|song_ai| song_ai.get_mut("candidate_pick_prompt"))
+        && let Some(replacement) = prompt
+            .as_str()
+            .and_then(SongAiConfig::replacement_for_legacy_candidate_pick_prompt)
+    {
+        *prompt = Value::String(replacement);
+    }
+    Ok(())
 }
 
 /// 内容迁移：旧 `ai_chat.answer_prompt` 去掉 `{{bot_history}}` 占位。
@@ -1270,6 +1293,43 @@ mod tests {
         );
         assert!(second.applied.is_empty(), "重复执行不得再声称迁移生效");
         assert_eq!(sections, once, "重复执行不得改变内容");
+    }
+
+    #[test]
+    fn candidate_pick_prompt_migration_updates_only_the_exact_old_default() {
+        use crate::features::song_request::SongAiConfig;
+
+        let old = SongAiConfig::LEGACY_CANDIDATE_PICK_PROMPT;
+        let custom = format!("{old}\n用户自定义规则");
+        let mut sections = BTreeMap::from([(
+            "song_ai".into(),
+            json!({
+                "candidate_pick_prompt": custom,
+            }),
+        )]);
+        assert!(
+            normalize_content(&mut sections)
+                .unwrap()
+                .changed_sections
+                .is_empty()
+        );
+        assert_eq!(sections["song_ai"]["candidate_pick_prompt"], json!(custom));
+
+        sections.get_mut("song_ai").unwrap()["candidate_pick_prompt"] = json!(old);
+        assert_eq!(
+            normalize_content(&mut sections).unwrap().changed_sections,
+            ["song_ai"]
+        );
+        assert_eq!(
+            sections["song_ai"]["candidate_pick_prompt"],
+            json!(SongAiConfig::default().candidate_pick_prompt)
+        );
+        assert!(
+            normalize_content(&mut sections)
+                .unwrap()
+                .changed_sections
+                .is_empty()
+        );
     }
 
     /// 幂等 + 不越界：自定义模板（不含占位）与其它用户设置原样保留。

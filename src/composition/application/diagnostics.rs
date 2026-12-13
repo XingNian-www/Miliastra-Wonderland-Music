@@ -213,10 +213,7 @@ impl AppServices {
                     .join("\n");
                 Ok(result)
             }
-            WebToolRequest::AiSearchPreview {
-                keyword,
-                prefer_accompaniment,
-            } => {
+            WebToolRequest::AiSearchPreview { keyword } => {
                 if !self.business.ai.enabled() {
                     return Err(anyhow!("AI 点歌未启用，请先配置 ai.api_key"));
                 }
@@ -227,11 +224,11 @@ impl AppServices {
                 let pick = if candidates.is_empty() {
                     None
                 } else {
-                    Some(self.business.ai.pick_song_candidate(
-                        &keyword,
-                        prefer_accompaniment,
-                        &candidates,
-                    )?)
+                    Some(
+                        self.business
+                            .ai
+                            .pick_song_candidate(&keyword, &candidates)?,
+                    )
                 };
                 let mut lines = vec![
                     format!("用户请求: {}", keyword),

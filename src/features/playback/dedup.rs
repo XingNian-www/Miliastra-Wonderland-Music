@@ -15,7 +15,6 @@ pub(crate) struct SongDedupCandidate {
     pub(super) title: String,
     pub(super) artist: String,
     pub(super) source: String,
-    pub(super) prefer_accompaniment: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -25,7 +24,6 @@ struct SongDedupEntry {
     title: String,
     artist: String,
     source: String,
-    prefer_accompaniment: bool,
     played_at: u64,
 }
 
@@ -105,7 +103,6 @@ impl PersistentSongDedupHistory {
             title: candidate.title,
             artist: candidate.artist,
             source: candidate.source,
-            prefer_accompaniment: candidate.prefer_accompaniment,
             played_at: now,
         });
         self.save_entries(&entries)?;
@@ -124,12 +121,23 @@ impl PersistentSongDedupHistory {
 }
 
 fn parse_history_entries(text: &str) -> Result<Vec<SongDedupEntry>> {
-    Ok(serde_json::from_str::<SongDedupHistoryFile>(text)?.entries)
+    let mut value: serde_json::Value = serde_json::from_str(text)?;
+    if let Some(entries) = value
+        .get_mut("entries")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for entry in entries
+            .iter_mut()
+            .filter_map(serde_json::Value::as_object_mut)
+        {
+            entry.remove("preferAccompaniment");
+        }
+    }
+    Ok(serde_json::from_value::<SongDedupHistoryFile>(value)?.entries)
 }
 
 fn same_song(candidate: &SongDedupCandidate, entry: &SongDedupEntry) -> bool {
     candidate.track_key == entry.track_key
-        && candidate.prefer_accompaniment == entry.prefer_accompaniment
 }
 
 #[cfg(test)]
@@ -144,6 +152,29 @@ mod tests {
 
     fn key(id: &str) -> TrackKey {
         TrackKey::new(ProviderId::QqMusic, id).unwrap()
+    }
+
+    #[test]
+    fn history_with_removed_preference_keeps_its_track() {
+        let entry = SongDedupEntry {
+            track_key: key("test-1"),
+            title: "示例曲".into(),
+            artist: String::new(),
+            source: "qqmusic".into(),
+            played_at: 10,
+        };
+        let mut old = serde_json::to_value(SongDedupHistoryFile {
+            entries: vec![entry],
+        })
+        .unwrap();
+        old["entries"][0]["preferAccompaniment"] = true.into();
+        let entries = parse_history_entries(&old.to_string()).unwrap();
+        assert_eq!(entries[0].track_key, key("test-1"));
+        assert!(
+            !serde_json::to_string(&entries)
+                .unwrap()
+                .contains("preferAccompaniment")
+        );
     }
 
     #[test]
@@ -182,7 +213,6 @@ mod tests {
             title: "晴天".to_string(),
             artist: "周杰伦".to_string(),
             source: "qqmusic".to_string(),
-            prefer_accompaniment: false,
             played_at: 1_000,
         });
         let candidate = SongDedupCandidate {
@@ -190,7 +220,6 @@ mod tests {
             title: "晴天".to_string(),
             artist: "周杰伦".to_string(),
             source: "qqmusic".to_string(),
-            prefer_accompaniment: false,
         };
         let config = SongDedupConfig {
             window_seconds: 60,
@@ -214,7 +243,6 @@ mod tests {
                 title: "晴天".to_string(),
                 artist: "周杰伦".to_string(),
                 source: "qqmusic".to_string(),
-                prefer_accompaniment: false,
                 played_at: SystemClock.unix_seconds(),
             }],
         };
@@ -223,34 +251,8 @@ mod tests {
             title: "晴天".to_string(),
             artist: "周杰伦".to_string(),
             source: "netease".to_string(),
-            prefer_accompaniment: false,
         };
         assert!(history.is_limited(&SongDedupConfig::default(), &candidate));
-    }
-
-    #[test]
-    fn accompaniment_and_original_are_separate() {
-        let history = PersistentSongDedupHistory {
-            path: PathBuf::new(),
-            clock: Arc::new(SystemClock),
-            store: crate::test_support::test_state_store(),
-            entries: vec![SongDedupEntry {
-                track_key: key("1"),
-                title: "晴天".to_string(),
-                artist: "周杰伦".to_string(),
-                source: "qqmusic".to_string(),
-                prefer_accompaniment: true,
-                played_at: SystemClock.unix_seconds(),
-            }],
-        };
-        let candidate = SongDedupCandidate {
-            track_key: key("1"),
-            title: "晴天".to_string(),
-            artist: "周杰伦".to_string(),
-            source: "netease".to_string(),
-            prefer_accompaniment: false,
-        };
-        assert!(!history.is_limited(&SongDedupConfig::default(), &candidate));
     }
 
     #[test]
@@ -264,7 +266,6 @@ mod tests {
                 title: "晴天".to_string(),
                 artist: "周杰伦".to_string(),
                 source: "qqmusic".to_string(),
-                prefer_accompaniment: false,
                 played_at: SystemClock.unix_seconds(),
             }],
         };
@@ -273,7 +274,6 @@ mod tests {
             title: "晴天".to_string(),
             artist: "周杰伦".to_string(),
             source: "qqmusic".to_string(),
-            prefer_accompaniment: false,
         };
         assert!(!history.is_limited(&SongDedupConfig::default(), &candidate));
     }
@@ -299,7 +299,6 @@ mod tests {
             title: "晴天".to_string(),
             artist: "周杰伦".to_string(),
             source: "qqmusic".to_string(),
-            prefer_accompaniment: false,
         };
         let config = SongDedupConfig {
             max_count: 1,

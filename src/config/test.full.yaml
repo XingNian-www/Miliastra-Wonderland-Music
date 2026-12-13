@@ -626,7 +626,7 @@ song_ai:
   recognize_prompt: ""
   # 留空使用内置提示词；可使用 {{request}}、{{songName}}、{{songSinger}}。
   match_prompt: ""
-  # 留空使用内置提示词；可使用 {{request}}、{{preferAccompaniment}}、{{preferAccompanimentInstruction}}、{{candidates}}。
+  # 留空使用内置提示词；可使用 {{request}}、{{candidates}}。
   candidate_pick_prompt: ""
 
 song_review:

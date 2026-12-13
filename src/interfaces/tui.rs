@@ -326,9 +326,6 @@ fn format_queue_item(item: &MonitorQueueItem) -> String {
         text.push_str(&item.source);
         text.push(']');
     }
-    if item.prefer_accompaniment {
-        text.push_str(" 伴奏");
-    }
     text
 }
 

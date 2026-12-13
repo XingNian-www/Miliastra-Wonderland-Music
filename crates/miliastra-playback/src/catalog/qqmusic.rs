@@ -1045,21 +1045,30 @@ impl QqMusicAdapter {
         }
     }
 
-    /// 请求 `VipLogin.VipLoginInter/vip_login_base`：真正的登录态接口。
+    /// 请求 `music.UserInfo.userInfoServer/GetLoginUserInfo`：真正的登录态校验接口。
     ///
-    /// 搜索端点匿名也可用（对照 `netease.rs` 的同一条规则），不能作为登录成功依据；
-    /// 本接口对匿名/过期会话返回业务错误码或空 `data`，只有有效会话才返回
-    /// `identity`。账号状态查询与登录凭据校验共用同一请求口径，避免两处判定再次分叉。
-    async fn vip_login_base(
+    /// `VipLogin.VipLoginInter/vip_login_base` 对匿名/过期会话也会返回 `code: 0` 且
+    /// `data.identity` 本身不包含 `uin`/`musicid`/`openid` 字段；而 `GetLoginUserInfo`
+    /// 对匿名或失效凭据直接返回 `code: 1000`，只有有效会话才返回 `code: 0` 与非空 `data`。
+    async fn login_user_info(
         &self,
         cookies: &BTreeMap<String, String>,
     ) -> Result<Value, CatalogError> {
-        let uin = first_cookie(cookies, &["uin", "wxuin"]).unwrap_or("0");
+        let uin = qq_normalized_uin(cookies);
+        let music_key =
+            first_cookie(cookies, &["qqmusic_key", "qm_keyst", "lqm_keyst"]).unwrap_or("");
+        let login_type = qq_refresh_login_type(music_key);
         let body = serde_json::json!({
-            "comm": {"ct": 24, "cv": 0, "uin": uin},
+            "comm": {
+                "ct": 24,
+                "cv": 0,
+                "uin": uin,
+                "authst": music_key,
+                "tmeLoginType": login_type
+            },
             "req_0": {
-                "module": "VipLogin.VipLoginInter",
-                "method": "vip_login_base",
+                "module": "music.UserInfo.userInfoServer",
+                "method": "GetLoginUserInfo",
                 "param": {}
             }
         });
@@ -1077,6 +1086,81 @@ impl QqMusicAdapter {
             .json::<Value>()
             .await
             .map_err(|error| CatalogError::InvalidResponse(error.to_string()))?;
+        if let Some(error) = qq_response_business_error(&value) {
+            return Err(match error {
+                CatalogError::AuthRequired(_) => CatalogError::CredentialRejected(
+                    "QQ Music GetLoginUserInfo rejected credentials".to_owned(),
+                ),
+                other => other,
+            });
+        }
+        if qq_validation_is_rejected(&value) {
+            return Err(CatalogError::InvalidResponse(
+                "QQ Music GetLoginUserInfo returned an unrecognized error code".to_owned(),
+            ));
+        }
+        Ok(value)
+    }
+
+    /// 请求 `VipLogin.VipLoginInter/vip_login_base`（读取 VIP 权益）并附带
+    /// `music.UserInfo.userInfoServer/GetLoginUserInfo`（校验登录态是否仍有效）。
+    ///
+    /// `vip_login_base` 对过期会话也会返回 `code: 0` 与全零 `identity`，因此必须在同一次
+    /// `musicu.fcg` 请求里附带 `GetLoginUserInfo`（`req_1`）来拦截失效凭据。
+    async fn vip_login_base(
+        &self,
+        cookies: &BTreeMap<String, String>,
+    ) -> Result<Value, CatalogError> {
+        let uin = qq_normalized_uin(cookies);
+        let music_key =
+            first_cookie(cookies, &["qqmusic_key", "qm_keyst", "lqm_keyst"]).unwrap_or("");
+        let login_type = qq_refresh_login_type(music_key);
+        let body = serde_json::json!({
+            "comm": {
+                "ct": 24,
+                "cv": 0,
+                "uin": uin,
+                "authst": music_key,
+                "tmeLoginType": login_type
+            },
+            "req_0": {
+                "module": "VipLogin.VipLoginInter",
+                "method": "vip_login_base",
+                "param": {}
+            },
+            "req_1": {
+                "module": "music.UserInfo.userInfoServer",
+                "method": "GetLoginUserInfo",
+                "param": {}
+            }
+        });
+        let response = self
+            .client
+            .post(self.search_url.clone())
+            .header("Cookie", cookie_header(cookies))
+            .header("Referer", "https://y.qq.com/")
+            .json(&body)
+            .send()
+            .await
+            .map_err(classify_request_error)?;
+        classify_status(&response)?;
+        let value = response
+            .json::<Value>()
+            .await
+            .map_err(|error| CatalogError::InvalidResponse(error.to_string()))?;
+        if let Some(auth_code) = value
+            .get("req_1")
+            .and_then(Value::as_object)
+            .and_then(qq_direct_code)
+            .filter(|code| *code != 0)
+        {
+            return Err(match classify_qq_refresh_code(auth_code) {
+                CatalogError::AuthRequired(_) => CatalogError::CredentialRejected(
+                    "QQ Music GetLoginUserInfo rejected credentials".to_owned(),
+                ),
+                other => other,
+            });
+        }
         if let Some(error) = qq_response_business_error(&value) {
             return Err(match error {
                 CatalogError::AuthRequired(_) => CatalogError::CredentialRejected(
@@ -1190,9 +1274,9 @@ impl SourceAdapter for QqMusicAdapter {
                 "QQ Music candidate provider does not match adapter".to_owned(),
             ));
         }
-        // 搜索端点匿名也可用（对照 netease.rs「搜索接口可匿名使用，不能作为登录成功的
-        // 依据」），因此改用只对有效会话返回身份的 vip_login_base。
-        let response = self.vip_login_base(candidate.cookies()).await?;
+        // 搜索端点与 vip_login_base 均对匿名会话返回 code=0；
+        // 改用 music.UserInfo.userInfoServer/GetLoginUserInfo（匿名/失效直接返回 code=1000）。
+        let response = self.login_user_info(candidate.cookies()).await?;
         qq_validate_login_response(&response)
     }
 
@@ -2345,52 +2429,39 @@ fn qq_validation_is_rejected(response: &Value) -> bool {
     qq_response_code(response).is_some_and(|code| code != 0)
 }
 
-/// `vip_login_base` 的身份快照：有效会话在 `data.identity` 里给出账号标识；匿名或
-/// 过期会话只返回空对象/无关字段。
-fn qq_login_identity(response: &Value) -> Option<&Value> {
-    let data = qq_response_data(response).filter(|value| value.is_object())?;
-    let identity = data
-        .get("identity")
-        .filter(|value| value.is_object())
-        .unwrap_or(data);
-    identity
-        .as_object()
-        .is_some_and(|object| !object.is_empty())
-        .then_some(identity)
+fn qq_normalized_uin(cookies: &BTreeMap<String, String>) -> &str {
+    first_cookie(cookies, &["uin", "wxuin"])
+        .map(|value| value.trim_start_matches('o'))
+        .filter(|value| !value.is_empty())
+        .unwrap_or("0")
 }
 
-/// 响应里是否有真实账号标识（`uin`/`musicid`/`openid` 等）。
-///
-/// 仅凭「没有业务错误码」不能判定登录成功：匿名响应对搜索端点同样合法，QQ 适配器
-/// 旧实现正是因此把匿名会话误判为已登录。身份字段缺失即视为凭据无效、需重新登录。
-fn qq_identity_has_account_id(identity: &Value) -> bool {
-    ["uin", "musicid", "str_musicid", "openid", "wxopenid", "qq"]
-        .iter()
-        .any(|field| {
-            identity.get(*field).is_some_and(|value| match value {
-                Value::String(text) => {
-                    let text = text.trim();
-                    !text.is_empty() && text != "0"
-                }
-                Value::Number(number) => {
-                    number.as_i64().is_some_and(|number| number > 0)
-                        || number.as_u64().is_some_and(|number| number > 0)
-                }
-                _ => false,
-            })
-        })
-}
-
-/// 登录凭据校验的纯判定：必须拿到真实账号标识，否则判为凭据无效（需重新登录）。
+/// 登录凭据校验的纯判定：`GetLoginUserInfo` 必须返回 `code: 0` 且 `data` 为非空对象；
+/// 匿名/过期会话会返回 `code: 1000` 或空 `data`，一律判为凭据无效（需重新登录）。
 fn qq_validate_login_response(response: &Value) -> Result<(), CatalogError> {
-    let Some(identity) = qq_login_identity(response) else {
+    if let Some(error) = qq_response_business_error(response) {
+        return Err(match error {
+            CatalogError::AuthRequired(_) => CatalogError::CredentialRejected(
+                "QQ Music GetLoginUserInfo rejected credentials; relogin is required".to_owned(),
+            ),
+            other => other,
+        });
+    }
+    if qq_response_code(response) != Some(0) {
         return Err(CatalogError::CredentialRejected(
-            "QQ Music vip_login_base returned no account identity; relogin is required".to_owned(),
+            "QQ Music GetLoginUserInfo returned no success code; relogin is required".to_owned(),
         ));
-    };
-    if !qq_identity_has_account_id(identity) {
+    }
+    let has_data = response
+        .get("req_0")
+        .or_else(|| response.get("req"))
+        .and_then(|envelope| envelope.get("data"))
+        .or_else(|| response.get("data"))
+        .and_then(Value::as_object)
+        .is_some_and(|object| !object.is_empty());
+    if !has_data {
         return Err(CatalogError::CredentialRejected(
-            "QQ Music vip_login_base identity has no user id; relogin is required".to_owned(),
+            "QQ Music GetLoginUserInfo returned empty user data; relogin is required".to_owned(),
         ));
     }
     Ok(())
@@ -2703,13 +2774,12 @@ mod tests {
         PlaybackEligibility, QQ_QIMEI_FALLBACK, QqDevice, QqMusicAdapter, QqQimei, QqQimeiCache,
         QqRequestOptions, classify_qq_refresh_code, merge_qq_web_cookie_updates,
         parse_qimei_response, parse_qq_date_ms, parse_search_candidates, qimei_is_fresh,
-        qimei_payload, qq_account_is_vip, qq_eligibility, qq_filename, qq_identity_has_account_id,
-        qq_is_auth_response_code, qq_login_identity, qq_refresh_login_type, qq_resolver_ids,
-        qq_response_business_error, qq_response_code, qq_response_data, qq_response_has_lyrics,
-        qq_response_payload_object, qq_response_requires_auth_refresh, qq_stream_url,
-        qq_validate_login_response, qq_validation_is_rejected, qq_vip_expire_at_ms,
-        random_beacon_id, replace_cookie_alias, replace_cookie_alias_from_values,
-        vip_vip_type_label,
+        qimei_payload, qq_account_is_vip, qq_eligibility, qq_filename, qq_is_auth_response_code,
+        qq_normalized_uin, qq_refresh_login_type, qq_resolver_ids, qq_response_business_error,
+        qq_response_code, qq_response_data, qq_response_has_lyrics, qq_response_payload_object,
+        qq_response_requires_auth_refresh, qq_stream_url, qq_validate_login_response,
+        qq_validation_is_rejected, qq_vip_expire_at_ms, random_beacon_id, replace_cookie_alias,
+        replace_cookie_alias_from_values, vip_vip_type_label,
     };
     use crate::catalog::{CatalogError, ProviderAccountStatus, SourceAdapter};
     use crate::credentials::{CredentialStore, ProviderCredential};
@@ -2927,16 +2997,15 @@ mod tests {
     }
 
     #[test]
-    fn qq_login_validation_requires_a_real_account_identity() {
-        // 匿名/过期会话：合法 JSON 但没有账号标识，必须判为「需重新登录」。
-        // 旧实现只用匿名可用的搜索端点 + “没有业务错误码”，会把这类响应当成功。
+    fn qq_login_validation_requires_success_code_and_non_empty_user_data() {
+        // 匿名/过期会话：GetLoginUserInfo 返回 code=1000 或空 data，必须判为「需重新登录」。
         for anonymous in [
+            json!({"code": 0, "req_0": {"code": 1000}}),
+            json!({"code": 0, "req_0": {"code": 1001, "data": {}}}),
             json!({"req_0": {"code": 0, "data": {}}}),
             json!({"req_0": {"code": 0}}),
-            json!({"req_0": {"code": 0, "data": {"identity": {"vip": 0, "HugeVip": 0}}}}),
-            json!({"req_0": {"code": 0, "data": {"uin": "0"}}}),
-            json!({"req_0": {"code": 0, "data": {"identity": {"musicid": 0}}}}),
-            json!({"req_0": {"code": 0, "data": {"identity": null}}}),
+            json!({"req_0": {"code": 0, "data": null}}),
+            json!({}),
         ] {
             assert!(
                 matches!(
@@ -2947,12 +3016,11 @@ mod tests {
             );
         }
 
-        // 有效会话：`identity`（或 `data` 根）带真实账号标识。
+        // 有效会话：GetLoginUserInfo 返回 code=0 且 data 为非空对象（例如含 info / nick / uin）。
         for authenticated in [
-            json!({"req_0": {"code": 0, "data": {"identity": {"uin": "12345", "vip": 1}}}}),
-            json!({"req_0": {"code": 0, "data": {"identity": {"musicid": 12345}}}}),
+            json!({"code": 0, "req_0": {"code": 0, "data": {"info": {"nick": "用户"}}}}),
             json!({"req_0": {"code": 0, "data": {"uin": "12345"}}}),
-            json!({"req_0": {"code": 0, "data": {"identity": {"openid": "openid-value"}}}}),
+            json!({"req_0": {"code": 0, "data": {"musicid": 12345}}}),
         ] {
             assert!(
                 qq_validate_login_response(&authenticated).is_ok(),
@@ -2962,20 +3030,110 @@ mod tests {
     }
 
     #[test]
-    fn qq_login_identity_prefers_the_nested_identity_object() {
-        let response = json!({
-            "req_0": {"code": 0, "data": {"identity": {"uin": 42}, "svip": 1}}
-        });
-        assert_eq!(
-            qq_login_identity(&response).and_then(|identity| identity.get("uin")),
-            Some(&json!(42))
+    fn qq_normalized_uin_strips_leading_o_prefix() {
+        let mut cookies = BTreeMap::from([("uin".to_owned(), "o12345678".to_owned())]);
+        assert_eq!(qq_normalized_uin(&cookies), "12345678");
+        cookies.clear();
+        cookies.insert("wxuin".to_owned(), "987654".to_owned());
+        assert_eq!(qq_normalized_uin(&cookies), "987654");
+        cookies.clear();
+        assert_eq!(qq_normalized_uin(&cookies), "0");
+    }
+
+    #[tokio::test]
+    async fn qq_validate_credential_uses_get_login_user_info_and_accepts_valid_session() {
+        let body = json!({
+            "code": 0,
+            "req_0": {
+                "code": 0,
+                "data": {
+                    "info": {
+                        "nick": "测试用户"
+                    }
+                }
+            }
+        })
+        .to_string();
+        let (endpoint, requests) = fixture_server(body);
+        let adapter = QqMusicAdapter::with_endpoints(
+            credentials(),
+            Duration::from_secs(2),
+            endpoint.clone(),
+            endpoint,
+        )
+        .unwrap();
+        let candidate = ProviderCredential::QqMusic {
+            cookies: BTreeMap::from([
+                ("uin".to_owned(), "o123456".to_owned()),
+                ("qqmusic_key".to_owned(), "Q_H_L_valid".to_owned()),
+            ]),
+        };
+
+        adapter.validate_credential(&candidate).await.unwrap();
+        let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            request.contains("\"module\":\"music.UserInfo.userInfoServer\"")
+                && request.contains("\"method\":\"GetLoginUserInfo\""),
+            "validate_credential must call GetLoginUserInfo, got: {request}"
         );
-        // 只有业务码、没有 data 的信封：响应对齐会回退到信封本身，但校验仍判为无效。
-        assert!(qq_validate_login_response(&json!({"req_0": {"code": 0}})).is_err());
-        assert!(qq_login_identity(&json!({"req_0": {"code": 0, "data": {}}})).is_none());
-        assert!(!qq_identity_has_account_id(&json!({"uin": "0"})));
-        assert!(!qq_identity_has_account_id(&json!({"vip": 1})));
-        assert!(qq_identity_has_account_id(&json!({"uin": "12345"})));
+        assert!(
+            request.contains("\"uin\":\"123456\""),
+            "validate_credential must strip leading o from uin, got: {request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qq_validate_credential_rejects_get_login_user_info_auth_error() {
+        let body = json!({"code": 0, "req_0": {"code": 1000}}).to_string();
+        let (endpoint, _requests) = fixture_server(body);
+        let adapter = QqMusicAdapter::with_endpoints(
+            credentials(),
+            Duration::from_secs(2),
+            endpoint.clone(),
+            endpoint,
+        )
+        .unwrap();
+        let candidate = ProviderCredential::QqMusic {
+            cookies: BTreeMap::from([
+                ("uin".to_owned(), "123456".to_owned()),
+                ("qqmusic_key".to_owned(), "Q_H_L_expired".to_owned()),
+            ]),
+        };
+
+        let error = adapter.validate_credential(&candidate).await.unwrap_err();
+        assert!(matches!(error, CatalogError::CredentialRejected(_)));
+    }
+
+    #[tokio::test]
+    async fn qq_account_status_rejects_expired_session_even_when_vip_login_base_returns_zero() {
+        // 真实线上行为：凭据失效时 vip_login_base (req_0) 仍返回 code=0 和全零 identity，
+        // 只有附带的 GetLoginUserInfo (req_1) 会返回 code=1000。
+        let body = json!({
+            "code": 0,
+            "req_0": {
+                "code": 0,
+                "data": {
+                    "identity": {
+                        "vip": 0
+                    }
+                }
+            },
+            "req_1": {
+                "code": 1000
+            }
+        })
+        .to_string();
+        let (endpoint, _requests) = fixture_server(body);
+        let adapter = QqMusicAdapter::with_endpoints(
+            credentials(),
+            Duration::from_secs(2),
+            endpoint.clone(),
+            endpoint,
+        )
+        .unwrap();
+
+        let error = adapter.account_status().await.unwrap_err();
+        assert!(matches!(error, CatalogError::CredentialRejected(_)));
     }
 
     #[test]

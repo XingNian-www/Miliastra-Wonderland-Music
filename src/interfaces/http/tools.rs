@@ -39,7 +39,6 @@ pub(crate) enum WebToolRequest {
     OcrBackendProbe,
     AiSearchPreview {
         keyword: String,
-        prefer_accompaniment: bool,
     },
 }
 
@@ -145,7 +144,7 @@ impl WebToolRequest {
             }
             Self::CaptureApiBenchmark { rounds } => format!("截图 API 基准: {rounds}轮"),
             Self::OcrBackendProbe => "OCR 后端探测".to_string(),
-            Self::AiSearchPreview { keyword, .. } => format!("AI 候选诊断: {keyword}"),
+            Self::AiSearchPreview { keyword } => format!("AI 候选诊断: {keyword}"),
         }
     }
 }

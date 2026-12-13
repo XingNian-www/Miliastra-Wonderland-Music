@@ -328,25 +328,14 @@ pub trait PlayerSearchPort: Send + 'static {
         &mut self,
         keyword: &str,
         source: &str,
-        prefer_accompaniment: bool,
     ) -> Result<Option<PickedCandidate>, PlayerSearchError>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlayerSearch {
-    Text {
-        keyword: String,
-        source: String,
-    },
-    Candidates {
-        keyword: String,
-        source: String,
-    },
-    Pick {
-        keyword: String,
-        source: String,
-        prefer_accompaniment: bool,
-    },
+    Text { keyword: String, source: String },
+    Candidates { keyword: String, source: String },
+    Pick { keyword: String, source: String },
 }
 
 impl PlayerSearch {
@@ -364,15 +353,10 @@ impl PlayerSearch {
         }
     }
 
-    pub fn pick(
-        keyword: impl Into<String>,
-        source: impl Into<String>,
-        prefer_accompaniment: bool,
-    ) -> Self {
+    pub fn pick(keyword: impl Into<String>, source: impl Into<String>) -> Self {
         Self::Pick {
             keyword: keyword.into(),
             source: source.into(),
-            prefer_accompaniment,
         }
     }
 }
@@ -1179,9 +1163,8 @@ impl PlayerSearchClient {
         &self,
         keyword: &str,
         source: &str,
-        prefer_accompaniment: bool,
     ) -> Result<Option<PickedCandidate>, PlayerSearchClientError> {
-        match self.execute(PlayerSearch::pick(keyword, source, prefer_accompaniment))? {
+        match self.execute(PlayerSearch::pick(keyword, source))? {
             PlayerSearchOutcome::Picked(candidate) => Ok(candidate),
             _ => Err(PlayerSearchClientError::UnexpectedOutcome(
                 "picked candidate",
@@ -1947,12 +1930,8 @@ fn execute_search(port: &mut impl PlayerSearchPort, search: &PlayerSearch) -> Pl
             .search_candidates(keyword, source)
             .map(PlayerSearchOutcome::Candidates)
             .unwrap_or_else(PlayerSearchOutcome::Failed),
-        PlayerSearch::Pick {
-            keyword,
-            source,
-            prefer_accompaniment,
-        } => port
-            .search_and_pick(keyword, source, *prefer_accompaniment)
+        PlayerSearch::Pick { keyword, source } => port
+            .search_and_pick(keyword, source)
             .map(PlayerSearchOutcome::Picked)
             .unwrap_or_else(PlayerSearchOutcome::Failed),
     }
@@ -2079,7 +2058,6 @@ mod tests {
             &mut self,
             _keyword: &str,
             _source: &str,
-            _prefer_accompaniment: bool,
         ) -> Result<Option<PickedCandidate>, PlayerSearchError> {
             Ok(None)
         }
@@ -2108,7 +2086,6 @@ mod tests {
             &mut self,
             _keyword: &str,
             _source: &str,
-            _prefer_accompaniment: bool,
         ) -> Result<Option<PickedCandidate>, PlayerSearchError> {
             Err(PlayerSearchError::new("backend failed"))
         }
@@ -2312,13 +2289,11 @@ mod tests {
             &mut self,
             keyword: &str,
             source: &str,
-            prefer_accompaniment: bool,
         ) -> Result<Option<PickedCandidate>, PlayerSearchError> {
-            self.calls.lock().unwrap().push(PlayerSearch::pick(
-                keyword,
-                source,
-                prefer_accompaniment,
-            ));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(PlayerSearch::pick(keyword, source));
             self.block_if_requested();
             Ok(Some(PickedCandidate::new(
                 test_candidate(
@@ -3273,7 +3248,7 @@ mod tests {
         let second = handle
             .submit_search(
                 BusinessOperationId::new(42),
-                PlayerSearch::pick("two", "source", true),
+                PlayerSearch::pick("two", "source"),
             )
             .unwrap();
         assert!(matches!(
@@ -3350,7 +3325,7 @@ mod tests {
             )]
         );
         assert_eq!(
-            client.search_and_pick("three", "source", true).unwrap(),
+            client.search_and_pick("three", "source").unwrap(),
             Some(PickedCandidate::new(
                 test_candidate("three picked", "miliastra://track/qqmusic/picked"),
                 "candidate listing"
@@ -3361,7 +3336,7 @@ mod tests {
             &[
                 PlayerSearch::text("one", "source"),
                 PlayerSearch::candidates("two", "source"),
-                PlayerSearch::pick("three", "source", true),
+                PlayerSearch::pick("three", "source"),
             ]
         );
         runtime.shutdown().unwrap();
@@ -3498,7 +3473,7 @@ mod tests {
         let queued_search = handle
             .submit_search(
                 BusinessOperationId::new(54),
-                PlayerSearch::pick("two", "source", false),
+                PlayerSearch::pick("two", "source"),
             )
             .unwrap();
 

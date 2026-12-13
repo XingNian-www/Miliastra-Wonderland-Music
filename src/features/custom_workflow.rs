@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{PointConfig, RectConfig};
 use crate::features::command::{CommandEnvelope, CommandPrefix, FeatureCommandMatch};
 pub use crate::ui::plan::{
-    WorkflowMouseButton, WorkflowOperation, WorkflowPixelStability, WorkflowPoint, WorkflowRect,
-    WorkflowResidency,
+    WorkflowHitSelector, WorkflowMouseButton, WorkflowOperation, WorkflowOrderBy,
+    WorkflowPixelStability, WorkflowPoint, WorkflowRect, WorkflowResidency,
 };
 
 const MIN_POLL_MS: u64 = 50;
@@ -125,6 +125,16 @@ fn validate_configured_step(step: &CustomWorkflowStep) -> Result<()> {
     {
         bail!("custom workflow step threshold must be between 0 and 1");
     }
+    if (step.order_by.is_some() || step.index.is_some())
+        && !matches!(step_type, "click_template" | "click_text")
+    {
+        bail!(
+            "自定义流程步骤「{step_type}」不支持 order_by/index；只有 click_template 和 click_text 能选择第几个命中"
+        );
+    }
+    if let Some(order_by) = step.order_by.as_deref() {
+        parse_order_by(order_by)?;
+    }
 
     match step_type {
         "key" | "press_key" if configured_text(step.key.as_deref()).is_empty() => {
@@ -206,6 +216,34 @@ fn configured_step_message(step: &CustomWorkflowStep) -> &str {
     }
 }
 
+/// `order_by` 的合法取值。大小写不敏感，避免用户从别处抄来大写枚举值时报错。
+fn parse_order_by(value: &str) -> Result<WorkflowOrderBy> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "score" => Ok(WorkflowOrderBy::Score),
+        "horizontal" => Ok(WorkflowOrderBy::Horizontal),
+        "vertical" => Ok(WorkflowOrderBy::Vertical),
+        "area" => Ok(WorkflowOrderBy::Area),
+        other => {
+            bail!("自定义流程 order_by 只允许 score/horizontal/vertical/area，当前为：{other}")
+        }
+    }
+}
+
+/// 未设置 order_by/index 时返回 None，调用方走原有的单命中路径；
+/// 只设置 index 时按 score 排序，保持「最高置信度」是默认基准。
+fn workflow_hit_selector(step: &CustomWorkflowStep) -> Result<Option<WorkflowHitSelector>> {
+    if step.order_by.is_none() && step.index.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(WorkflowHitSelector {
+        order_by: match step.order_by.as_deref() {
+            Some(value) => parse_order_by(value)?,
+            None => WorkflowOrderBy::Score,
+        },
+        index: step.index.unwrap_or(0),
+    }))
+}
+
 fn supported_step_type(step_type: &str) -> bool {
     matches!(
         step_type,
@@ -277,6 +315,11 @@ pub struct CustomWorkflowStep {
     pub wait_ms: Option<u64>,
     pub hold_seconds_arg: Option<usize>,
     pub stable_after_absent: Option<bool>,
+    /// 多个识别命中时的排序方式：score / horizontal / vertical / area。
+    /// 仅 click_template / click_text 支持；留空时保持「唯/首个命中」的原有行为。
+    pub order_by: Option<String>,
+    /// 排序后取第几个命中，0 为第一个，负数从末尾数；默认 0。
+    pub index: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -788,6 +831,7 @@ impl CustomWorkflowService {
                     timeout_ms,
                     poll_ms,
                     offset: step.click_offset.unwrap_or(PointConfig::new(0, 0)).into(),
+                    selector: workflow_hit_selector(step)?,
                 },
             ))
         } else {
@@ -855,6 +899,7 @@ impl CustomWorkflowService {
                     timeout_ms,
                     poll_ms,
                     offset: step.click_offset.unwrap_or(PointConfig::new(0, 0)).into(),
+                    selector: workflow_hit_selector(step)?,
                 },
             ))
         } else {
@@ -1616,6 +1661,8 @@ mod tests {
             wait_ms: None,
             hold_seconds_arg: None,
             stable_after_absent: None,
+            order_by: None,
+            index: None,
         }
     }
 
@@ -2184,6 +2231,119 @@ mod tests {
             } if template == &PathBuf::from("assets/button.png") && *threshold == 0.9
         ));
         assert_eq!(operations[1], WorkflowOperation::Wait { duration_ms: 75 });
+    }
+
+    #[test]
+    fn click_selector_maps_order_by_and_index() {
+        let mut value = workflow();
+        let mut template = step("click_template");
+        template.template = Some("button".to_string());
+        template.region = Some(RectConfig {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        });
+        template.order_by = Some("Vertical".to_string());
+        template.index = Some(-1);
+        value.steps = vec![template];
+        let plan = CustomWorkflowService::new(config(value), defaults())
+            .prepare(&invocation(""))
+            .unwrap();
+
+        assert!(matches!(
+            &only_action_plan(&plan)[0],
+            WorkflowOperation::ClickTemplate {
+                selector: Some(selector),
+                ..
+            } if selector.order_by == WorkflowOrderBy::Vertical && selector.index == -1
+        ));
+    }
+
+    #[test]
+    fn selector_defaults_to_score_when_only_index_is_configured() {
+        let mut value = workflow();
+        let mut text = step("click_text");
+        text.text = Some("目标".to_string());
+        text.region = Some(RectConfig {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        });
+        text.index = Some(1);
+        value.steps = vec![text];
+        let plan = CustomWorkflowService::new(config(value), defaults())
+            .prepare(&invocation(""))
+            .unwrap();
+
+        assert!(matches!(
+            &only_action_plan(&plan)[0],
+            WorkflowOperation::ClickText {
+                selector: Some(selector),
+                ..
+            } if selector.order_by == WorkflowOrderBy::Score && selector.index == 1
+        ));
+    }
+
+    #[test]
+    fn selector_is_rejected_on_steps_that_only_wait_or_send() {
+        for kind in ["wait_template", "wait_text", "send_chat"] {
+            let mut value = workflow();
+            let mut invalid = step(kind);
+            match kind {
+                "wait_template" => {
+                    invalid.template = Some("button".to_string());
+                    invalid.region = Some(RectConfig {
+                        x: 1,
+                        y: 2,
+                        width: 3,
+                        height: 4,
+                    });
+                }
+                "wait_text" => {
+                    invalid.text = Some("目标".to_string());
+                    invalid.region = Some(RectConfig {
+                        x: 1,
+                        y: 2,
+                        width: 3,
+                        height: 4,
+                    });
+                }
+                _ => invalid.message = Some("文案".to_string()),
+            }
+            invalid.index = Some(0);
+            value.steps = vec![invalid];
+
+            let error = config(value).validate().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("只有 click_template 和 click_text"),
+                "kind={kind} error={error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_order_by_is_rejected_with_allowed_values() {
+        let mut value = workflow();
+        let mut invalid = step("click_template");
+        invalid.template = Some("button".to_string());
+        invalid.region = Some(RectConfig {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        });
+        invalid.order_by = Some("random".to_string());
+        value.steps = vec![invalid];
+
+        let error = config(value).validate().unwrap_err();
+        assert!(
+            error.to_string().contains("score/horizontal/vertical/area"),
+            "error={error:#}"
+        );
     }
 
     #[test]

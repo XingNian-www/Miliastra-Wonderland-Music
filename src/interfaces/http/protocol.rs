@@ -1647,17 +1647,6 @@ fn query_value<'a>(query: &'a [(String, String)], key: &str) -> Option<&'a str> 
         .map(|(_, value)| value.as_str())
 }
 
-fn query_value_or<'a>(
-    query: &'a [(String, String)],
-    primary: &str,
-    fallback: &str,
-) -> Option<&'a str> {
-    match query_value(query, primary) {
-        Some(value) if !value.is_empty() => Some(value),
-        _ => query_value(query, fallback),
-    }
-}
-
 fn normalize_keyword(value: Option<&str>) -> std::result::Result<String, AppError> {
     let keyword = assert_no_control_chars(value.unwrap_or(""), "keyword")?
         .trim()

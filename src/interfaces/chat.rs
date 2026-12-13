@@ -286,14 +286,14 @@ mod tests {
     #[test]
     fn fullwidth_at_prefix_routes_without_changing_song_parameters() {
         for (text, message_type) in [
-            ("用户：＠点歌 晴天 周杰伦", "blue"),
-            ("【用户】：＠点歌 晴天 周杰伦", "pink"),
+            ("用户：＠点歌 测试曲 伴奏", "blue"),
+            ("【用户】：＠点歌 测试曲 伴奏", "pink"),
         ] {
             let parsed = parse_text(text, message_type).expect("fullwidth at command");
             let ModuleCommand::SongRequest(song) = parsed.command else {
                 panic!("expected song request");
             };
-            assert_eq!(song.keyword, "晴天 周杰伦");
+            assert_eq!(song.keyword, "测试曲 伴奏");
         }
     }
 
@@ -313,7 +313,6 @@ mod tests {
                 keyword: "醉 三无Marblue".to_string(),
                 source: SongSource::QqMusic,
                 prefix: "点歌".to_string(),
-                prefer_accompaniment: false,
                 ai_assisted: false,
                 friend_username: String::new(),
             })
@@ -907,7 +906,6 @@ mod tests {
                 keyword: "晴天 周杰伦".to_string(),
                 source: SongSource::QqMusic,
                 prefix: "AI点歌".to_string(),
-                prefer_accompaniment: false,
                 ai_assisted: true,
                 friend_username: String::new(),
             })
@@ -925,7 +923,6 @@ mod tests {
                 keyword: "晴天 周杰伦".to_string(),
                 source: SongSource::QqMusic,
                 prefix: "AI点歌".to_string(),
-                prefer_accompaniment: false,
                 ai_assisted: true,
                 friend_username: String::new(),
             })
@@ -946,7 +943,6 @@ mod tests {
                 keyword: "晴天 周杰伦".to_string(),
                 source: SongSource::QqMusic,
                 prefix: "点歌".to_string(),
-                prefer_accompaniment: false,
                 ai_assisted: false,
                 friend_username: String::new(),
             })
@@ -963,7 +959,6 @@ mod tests {
                 keyword: "BV1GJ4J1x7h7".to_string(),
                 source: SongSource::Bilibili,
                 prefix: "点歌".to_string(),
-                prefer_accompaniment: false,
                 ai_assisted: false,
                 friend_username: "Alice".to_string(),
             })
@@ -1073,7 +1068,6 @@ mod tests {
                     keyword: "晴天 周杰伦".to_string(),
                     source: SongSource::Netease,
                     prefix: "网易云点歌".to_string(),
-                    prefer_accompaniment: false,
                     ai_assisted: false,
                     friend_username: if parsed.message_type == "pink" {
                         "Alice".to_string()
@@ -1098,7 +1092,6 @@ mod tests {
                 keyword: "BV1xx411c7mD".to_string(),
                 source: SongSource::Bilibili,
                 prefix: "B站点歌".to_string(),
-                prefer_accompaniment: false,
                 ai_assisted: false,
                 friend_username: String::new(),
             })
@@ -1116,7 +1109,6 @@ mod tests {
                 keyword: "晴天 周杰伦".to_string(),
                 source: SongSource::Kugou,
                 prefix: "酷狗点歌".to_string(),
-                prefer_accompaniment: false,
                 ai_assisted: false,
                 friend_username: String::new(),
             })
@@ -1136,7 +1128,6 @@ mod tests {
                 keyword: "晴天 周杰伦".to_string(),
                 source: SongSource::Kugou,
                 prefix: "酷狗点歌".to_string(),
-                prefer_accompaniment: false,
                 ai_assisted: false,
                 friend_username: "Alice".to_string(),
             })
@@ -1154,7 +1145,6 @@ mod tests {
                 keyword: "晴天 周杰伦".to_string(),
                 source: SongSource::Bilibili,
                 prefix: "B站点歌".to_string(),
-                prefer_accompaniment: false,
                 ai_assisted: false,
                 friend_username: "Alice".to_string(),
             })
@@ -1174,7 +1164,6 @@ mod tests {
                 keyword: "晴天 周杰伦".to_string(),
                 source: SongSource::Bilibili,
                 prefix: "B站点歌".to_string(),
-                prefer_accompaniment: false,
                 ai_assisted: false,
                 friend_username: "Alice".to_string(),
             })
@@ -1218,7 +1207,6 @@ mod tests {
                 keyword: "晴天 周杰伦".to_string(),
                 source: SongSource::All,
                 prefix: "AI点歌".to_string(),
-                prefer_accompaniment: false,
                 ai_assisted: true,
                 friend_username: "Alice".to_string(),
             })

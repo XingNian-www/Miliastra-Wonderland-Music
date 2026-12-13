@@ -898,12 +898,6 @@ a.btn {
 
 /* ========== 紧凑表单与音量控件 ========== */
 
-.compact-form {
-  display: grid;
-  grid-template-columns: minmax(0,1fr) 82px;
-  gap: var(--sp-2);
-}
-
 .switch-line {
   display: inline-flex;
   align-items: center;
@@ -1138,10 +1132,6 @@ input[type=range]::-moz-range-track {
 .playback-request-panel .panel-body>input:first-child {
   height: 40px;
   font-size: var(--fs-title);
-}
-
-.playback-request-panel .compact-form {
-  grid-template-columns: minmax(0,1fr) auto;
 }
 
 .playback-request-panel>.panel-body>.controls {
@@ -2341,7 +2331,7 @@ input[type=range]::-moz-range-track {
 }
 
 @media (max-width:720px) {
-  .controls, .two, .three, .compact-form, .turtle-toolbar, .turtle-grid, .login-session-grid, .login-facts, .login-qr {
+  .controls, .two, .three, .turtle-toolbar, .turtle-grid, .login-session-grid, .login-facts, .login-qr {
     grid-template-columns: 1fr;
   }
 
@@ -3231,13 +3221,6 @@ input[type="range"] {
   align-items: center;
 }
 
-.tools-ai-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  gap: 8px;
-  align-items: center;
-}
-
 /* 行内控件等高。
  *
  * `align-items: center` 只做垂直居中，不统一高度：同一行里 input 走全局
@@ -3250,8 +3233,7 @@ input[type="range"] {
  * 全局抬高会把那些地方一起撑开。
  */
 .tools-grid-row > *,
-.tools-xyz > *,
-.tools-ai-row > * {
+.tools-xyz > * {
   height: var(--btn-h);
   min-height: var(--btn-h);
   /* 按钮自带 padding 上下 6px，拉到 32px 后文字靠 line-height 居中即可，
@@ -3262,8 +3244,7 @@ input[type="range"] {
 /* `.btn.small` 是 (0,2,0)，比上面那条 (0,1,0) 高，光写子选择器压不住它。
  * 这里用同特异度的「行容器 + 两段」形式覆盖，只作用于行内按钮。 */
 .tools-grid-row > .btn.small,
-.tools-xyz > .btn.small,
-.tools-ai-row > .btn.small {
+.tools-xyz > .btn.small {
   height: var(--btn-h);
   min-height: var(--btn-h);
   padding-top: 0;
@@ -3302,10 +3283,6 @@ input[type="range"] {
 
   .tools-xyz .btn {
     grid-column: 1 / -1;
-  }
-
-  .tools-ai-row {
-    grid-template-columns: 1fr;
   }
 
   .overview-quick-grid {
@@ -4090,8 +4067,7 @@ input[type="checkbox"]:checked::after {
 .tools-fold-body .tools-field > select,
 .tools-fold-body .tools-field > .tools-grid-row,
 .tools-fold-body .tools-field > .tools-row,
-.tools-fold-body .tools-field > .tools-xyz,
-.tools-fold-body .tools-field > .tools-ai-row {
+.tools-fold-body .tools-field > .tools-xyz {
   width: 100%;
 }
 

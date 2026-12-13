@@ -113,6 +113,7 @@
     <div class="config-string-row">
       <input
         type="password"
+        :aria-label="field.label || field.path"
         :value="secretText"
         placeholder="留空表示不修改"
         autocomplete="new-password"

@@ -209,13 +209,13 @@ test('顶层数组路由：/queue /search/candidates /player/providers /history 
   }
   const queue = getJson('/queue')
   for (const item of queue) {
-    for (const key of ['id', 'keyword', 'source', 'preferAccompaniment', 'requester', 'friendUsername']) {
-      assert.ok(key in item, `/queue 项缺 ${key}`)
-    }
+    const expectedKeys = ['aiOriginalText', 'candidateSnapshot', 'dedupBypass', 'friendUsername', 'id', 'keyword', 'playlistAuto', 'requester', 'source']
     // track 是 skip_serializing_if 的 Option：没有时后端**省略该键**而不是写 null。
-    if ('track' in item && item.track !== undefined) {
-      assert.ok(item.track.trackRef.key.provider)
+    if ('track' in item) {
+      expectedKeys.push('track')
+      assert.ok(item.track?.trackRef.key.provider)
     }
+    assert.deepEqual(Object.keys(item).sort(), expectedKeys)
   }
   const history = getJson('/history')
   for (const item of history) assert.deepEqual(Object.keys(item).sort(), ['command', 'ok', 'query', 'result', 'time'])

@@ -14,7 +14,7 @@
 import { computed, ref, onBeforeUnmount, onMounted } from 'vue'
 import { handleAuth, isDirty, loadConfig, state, toast } from '../store.js'
 import { friendlyError } from '../util/format.js'
-import { isSecretField } from '../util/configSchema.js'
+import { isSecretField, isVisualField } from '../util/configSchema.js'
 import { navigateTo, registerDirtySource } from '../router.js'
 import { useConfigSections } from './useConfigSections.js'
 import { useConfigDraft } from './useConfigDraft.js'
@@ -69,15 +69,13 @@ export function useConfigForm(scope = DEFAULT_SCOPE) {
   })
 
   /* ---------- 当前段的派生展示 ---------- */
-  /**
-   * 视觉档案提示条是否显示。
-   *
-   * 注意：旧页面写的是 `v-if="activeSection === 'visual'"`，而 activeSection 是
-   * 对象（computed 返回 section 实例），与字符串比较**恒为 false**——这条提示条
-   * 在旧版本里从来没显示过。这里原样保留该结果（行为等价优先），
-   * 如需真正显示请改成 `activeSection.value?.name === 'visual'` 并同步调整回归用例。
-   */
-  const showVisualHint = computed(() => nav.activeSection.value === 'visual')
+  const fullSchema = computed(() => (Array.isArray(state.schema) ? state.schema : []))
+  // 所有视觉字段都已移出通用导航；提示不能再依赖选中「视觉档案」段。
+  const showVisualHint = computed(() => fullSchema.value.some((section) => section.fields?.some(isVisualField)))
+  const fullActiveSection = computed(() =>
+    fullSchema.value.find((section) => section.name === nav.activeSection.value?.name),
+  )
+  const activeSectionHasVisualFields = computed(() => !!fullActiveSection.value?.fields?.some(isVisualField))
 
   const isEmojiSection = computed(() => nav.activeSection.value?.name === 'emoji')
 
@@ -107,6 +105,7 @@ export function useConfigForm(scope = DEFAULT_SCOPE) {
 
   /* ---------- 事件包装：确认框与 toast 留在这一层，子组件保持纯展示 ---------- */
   function resetField(field) {
+    if (isVisualField(field)) return
     // secret 没有可下发的默认值，「恢复默认」的真实语义是清除已保存的密钥
     // （草稿层写的是 {"__clear__": true}）。文案与 AI 页统一，见审计 O1。
     if (isSecretField(field)) {
@@ -119,11 +118,14 @@ export function useConfigForm(scope = DEFAULT_SCOPE) {
   }
 
   function restoreSectionDefaults() {
-    const section = nav.activeSection.value
+    const section = fullActiveSection.value
     if (!section) return
-    if (!window.confirm(`将「${section.label}」整段按 schema 默认值重建（尚未保存）？`)) return
-    form.restoreSectionDefaults(section.fields)
-    toast(`已按默认值重建「${section.label}」，请检查后保存`, 'ok')
+    const label = `「${section.label}」`
+    const mixed = activeSectionHasVisualFields.value
+    const action = mixed ? `${label}的普通设置恢复为默认值（不改动视觉参数）` : `${label}整段按 schema 默认值重建`
+    if (!window.confirm(`将${action}（尚未保存）？`)) return
+    form.restoreSectionDefaults(section)
+    toast(mixed ? `已恢复${label}的普通设置，请检查后保存` : `已按默认值重建${label}，请检查后保存`, 'ok')
   }
 
   async function save() {
@@ -278,6 +280,7 @@ export function useConfigForm(scope = DEFAULT_SCOPE) {
     rollback: history.rollback,
     // 当前段的派生展示
     showVisualHint,
+    activeSectionHasVisualFields,
     isEmojiSection,
     emojiAllowed,
     emojiAllowedField,

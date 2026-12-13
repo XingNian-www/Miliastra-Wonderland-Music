@@ -18,6 +18,21 @@ function nestedGet(object, path) {
 /** 配置中心的 IA 与旧版一致：这些段各有独立页面，不在配置中心重复出现。 */
 export const HIDDEN_SECTIONS = new Set(['identity', 'ai', 'ai_chat', 'tts', 'command_access'])
 
+export function isVisualField(field) {
+  return field.managedBy === 'visual'
+}
+
+/** 只投影普通表单的 schema；不要用它裁剪原始配置值。旧 schema 无标记的字段照常保留。 */
+export function projectConfigSections(schema) {
+  if (!Array.isArray(schema)) return []
+  return schema.flatMap((section) => {
+    if (HIDDEN_SECTIONS.has(section.name)) return []
+    const fields = (section.fields || []).filter((field) => !isVisualField(field))
+    if (fields.length === sectionFieldCount(section)) return [section]
+    return fields.length ? [{ ...section, fields }] : []
+  })
+}
+
 export const DOMAIN_ORDER = ['recognition', 'playback', 'interaction', 'entertainment', 'system']
 
 export const DOMAIN_LABELS = {
@@ -133,6 +148,26 @@ export function deleteNested(target, segments) {
 /** 字段路径 `a.b.c` 去掉段名后的剩余段，例如 `playback.volume` → ['volume']。 */
 export function fieldSegments(field) {
   return String(field.path).split('.').slice(1)
+}
+
+/** 普通段维持原有重建行为；混合段只重设普通字段，保留其余值以便整段提交。 */
+export function rebuildSectionDefaults(section, draftSection) {
+  const fields = section.fields || []
+  const mixed = fields.some(isVisualField)
+  const rebuilt = mixed && draftSection ? deepClone(draftSection) : {}
+  for (const field of fields) {
+    if (isVisualField(field) || field.source === 'bootstrap' || isSecretField(field)) continue
+    const segments = fieldSegments(field)
+    if (!segments.length) continue
+    if (segments.length > 1) {
+      const parent = segments.slice(0, -1).join('.')
+      const parentField = fields.find((item) => item.path === `${section.name}.${parent}`)
+      if (parentField && parentField.default == null) continue
+      if (nestedGet(rebuilt, parent) === null) continue
+    }
+    setNested(rebuilt, segments, field.default == null ? null : deepClone(field.default))
+  }
+  return rebuilt
 }
 
 /**

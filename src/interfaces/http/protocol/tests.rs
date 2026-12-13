@@ -3910,11 +3910,11 @@ fn command_panel_explains_default_song_source_semantics() {
 }
 
 #[test]
-fn queue_add_defaults_api_requester_when_not_provided() {
+fn queue_add_preserves_keyword_and_defaults_api_requester() {
     let state = test_state();
     queue_add(
         &[
-            ("keyword".to_string(), "测试歌曲".to_string()),
+            ("keyword".to_string(), "测试曲 伴奏".to_string()),
             ("source".to_string(), "qqmusic".to_string()),
         ],
         &state,
@@ -3926,6 +3926,7 @@ fn queue_add_defaults_api_requester_when_not_provided() {
         .queries
         .playback_queue_snapshot()
         .expect("playback queue snapshot");
+    assert_eq!(queue[0].keyword, "测试曲 伴奏");
     assert_eq!(queue[0].requester, "WEB/API");
     // HTTP 默认不绕过去重。
     assert!(!queue[0].dedup_bypass);
@@ -4232,13 +4233,14 @@ fn chat_send_requires_non_empty_text() {
 }
 
 #[test]
-fn remote_song_command_builds_console_plain_song() {
+fn remote_song_command_preserves_literal_keyword() {
     let state = test_state();
-    state
-        .application
-        .commands
-        .remote_song("晴天 伴奏".to_string(), "qqmusic".to_string(), false, false)
-        .expect("remote song command");
+    enqueue_remote_song(
+        &[("keyword".to_string(), "测试曲  伴奏".to_string())],
+        &state,
+        false,
+    )
+    .expect("remote song command");
     let tasks = state.recording.formal_tasks();
     let RecordedFormalTaskKind::Command(pending) = &tasks[0].kind else {
         panic!("expected song command");
@@ -4246,12 +4248,11 @@ fn remote_song_command_builds_console_plain_song() {
 
     assert_eq!(pending.routed.message_type, "控制台");
     assert_eq!(pending.routed.username, "控制台");
-    assert_eq!(pending.routed.raw, "点歌 晴天 伴奏");
+    assert_eq!(pending.routed.raw, "点歌 测试曲  伴奏");
     match &pending.routed.command {
         ModuleCommand::SongRequest(song) => {
-            assert_eq!(song.keyword, "晴天");
+            assert_eq!(song.keyword, "测试曲  伴奏");
             assert_eq!(song.source, SongSource::QqMusic);
-            assert!(song.prefer_accompaniment);
             assert!(!song.ai_assisted);
             assert!(song.friend_username.is_empty());
         }
@@ -4265,16 +4266,17 @@ fn remote_song_command_builds_console_ai_song() {
     state
         .application
         .commands
-        .remote_song("晴天".to_string(), "qqmusic".to_string(), false, true)
+        .remote_song("伴奏".to_string(), "qqmusic".to_string(), true)
         .expect("remote ai song command");
     let tasks = state.recording.formal_tasks();
     let RecordedFormalTaskKind::Command(pending) = &tasks[0].kind else {
         panic!("expected song command");
     };
 
-    assert_eq!(pending.routed.raw, "AI点歌 晴天");
+    assert_eq!(pending.routed.raw, "AI点歌 伴奏");
     match &pending.routed.command {
         ModuleCommand::SongRequest(song) => {
+            assert_eq!(song.keyword, "伴奏");
             assert_eq!(song.source, SongSource::All);
             assert!(song.ai_assisted);
         }
@@ -4288,19 +4290,14 @@ fn remote_song_command_supports_bilibili_source() {
     state
         .application
         .commands
-        .remote_song(
-            "耀斑 HOYO-MiX".to_string(),
-            "bilibili".to_string(),
-            false,
-            false,
-        )
+        .remote_song("测试曲".to_string(), "bilibili".to_string(), false)
         .expect("remote bilibili song command");
     let tasks = state.recording.formal_tasks();
     let RecordedFormalTaskKind::Command(pending) = &tasks[0].kind else {
         panic!("expected song command");
     };
 
-    assert_eq!(pending.routed.raw, "B站点歌 耀斑 HOYO-MiX");
+    assert_eq!(pending.routed.raw, "B站点歌 测试曲");
     match &pending.routed.command {
         ModuleCommand::SongRequest(song) => {
             assert_eq!(song.source, SongSource::Bilibili);
@@ -4391,12 +4388,7 @@ fn remote_plain_song_rejects_multi_source() {
     let error = state
         .application
         .commands
-        .remote_song(
-            "晴天".to_string(),
-            "qqmusic,netease".to_string(),
-            false,
-            false,
-        )
+        .remote_song("测试曲".to_string(), "qqmusic,netease".to_string(), false)
         .unwrap_err();
 
     assert_eq!(error.status, 400);

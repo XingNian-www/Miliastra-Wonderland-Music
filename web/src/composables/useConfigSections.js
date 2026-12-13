@@ -8,9 +8,8 @@ import { state } from '../store.js'
 import {
   DOMAIN_LABELS,
   DOMAIN_ORDER,
-  HIDDEN_SECTIONS,
   EFFECT_LABELS,
-  sectionFieldCount,
+  projectConfigSections,
 } from '../util/configSchema.js'
 
 const SECTION_MEMORY_KEY = 'miliastraConfigSection'
@@ -31,10 +30,8 @@ export function useConfigSections() {
 
   const searchQuery = computed(() => searchText.value.trim().toLowerCase())
 
-  /** 可见段：过滤掉有独立页面的段（identity / ai / ai_chat / tts / command_access）。 */
-  const sections = computed(() =>
-    (Array.isArray(state.schema) ? state.schema : []).filter((section) => !HIDDEN_SECTIONS.has(section.name)),
-  )
+  // 导航、搜索、字段计数与编辑器共用投影，不改原始 schema 或配置值。
+  const sections = computed(() => projectConfigSections(state.schema))
 
   const visibleSections = computed(() => {
     const query = searchQuery.value
@@ -145,6 +142,7 @@ export function useConfigSections() {
   }
 
   function selectSection(name) {
+    if (!sections.value.some((section) => section.name === name)) return
     activeSectionName.value = name
     try {
       localStorage.setItem(SECTION_MEMORY_KEY, name)
@@ -189,7 +187,9 @@ export function useConfigSections() {
 
   watch(visibleSections, (list) => {
     if (!list.length) return
-    if (!list.some((section) => section.name === activeSectionName.value)) {
+    if (!activeSectionName.value) {
+      selectInitialSection()
+    } else if (!list.some((section) => section.name === activeSectionName.value)) {
       activeSectionName.value = list[0].name
     }
   })
@@ -214,6 +214,5 @@ export function useConfigSections() {
     toggleDomain,
     highlight,
     revealField,
-    sectionFieldCount,
   }
 }

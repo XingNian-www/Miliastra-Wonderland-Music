@@ -285,18 +285,7 @@ pub(super) fn tool_ai_preview_route(
     state: &HttpSharedState,
 ) -> std::result::Result<String, AppError> {
     let keyword = normalize_keyword(query_value(query, "keyword"))?;
-    let prefer_accompaniment = parse_bool(query_value_or(
-        query,
-        "preferAccompaniment",
-        "accompaniment",
-    ));
-    enqueue_web_tool(
-        state,
-        WebToolRequest::AiSearchPreview {
-            keyword,
-            prefer_accompaniment,
-        },
-    )
+    enqueue_web_tool(state, WebToolRequest::AiSearchPreview { keyword })
 }
 
 pub(super) fn enqueue_web_tool(

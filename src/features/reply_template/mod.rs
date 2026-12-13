@@ -995,7 +995,7 @@ fn command_has_any_released_new_key(
 /// 用户改一处就能看到全部帮助，不必在三个文本框之间来回找。
 pub(crate) const HELP_SONG_REQUEST: ReplyTemplate = ReplyTemplate {
     key: "help.song_request",
-    default: "点歌示例: @点歌/@AI点歌 歌名 歌手 伴奏,输入伴奏时优先匹配伴奏\n切换网易平台: @网易点歌/@网易云点歌 歌名 歌手 伴奏,默认为QQ平台\n可用 @QQ点歌/@网易点歌/@网易云点歌 指定来源,@AI点歌用于智能识别歌名歌手",
+    default: "点歌示例: @点歌/@AI点歌 歌名 歌手\n切换网易平台: @网易点歌/@网易云点歌 歌名 歌手,默认为QQ平台\n可用 @QQ点歌/@网易点歌/@网易云点歌 指定来源,@AI点歌用于智能识别歌名歌手",
     summary: "大厅帮助（点歌）",
     group: "管理",
 };

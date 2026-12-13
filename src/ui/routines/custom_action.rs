@@ -18,10 +18,10 @@ use crate::runtime::ui::{
 use crate::text::normalize_comparison_text as normalize_lock_text;
 use crate::ui::frame::{Canvas, resize_to_canvas};
 use crate::ui::plan::{
-    WorkflowMouseButton, WorkflowOperation, WorkflowPixelStability, WorkflowPoint, WorkflowRect,
-    WorkflowResidency,
+    WorkflowHitSelector, WorkflowMouseButton, WorkflowOperation, WorkflowOrderBy,
+    WorkflowPixelStability, WorkflowPoint, WorkflowRect, WorkflowResidency,
 };
-use crate::ui::template::{TemplateHit, best_template_hit, template_exists};
+use crate::ui::template::{TemplateHit, best_template_hit, find_template_hits, template_exists};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CustomActionPlan {
@@ -387,18 +387,33 @@ fn execute_operation(
             timeout_ms,
             poll_ms,
             offset,
+            selector,
         } => {
-            let hit = wait_template(
-                context,
-                running,
-                canvas,
-                &template,
-                region,
-                threshold,
-                timeout_ms,
-                poll_ms,
-                input_performed,
-            )?;
+            let hit = match selector {
+                Some(selector) => wait_template_selected(
+                    context,
+                    running,
+                    canvas,
+                    &template,
+                    region,
+                    threshold,
+                    timeout_ms,
+                    poll_ms,
+                    input_performed,
+                    selector,
+                )?,
+                None => wait_template(
+                    context,
+                    running,
+                    canvas,
+                    &template,
+                    region,
+                    threshold,
+                    timeout_ms,
+                    poll_ms,
+                    input_performed,
+                )?,
+            };
             let center = hit.center();
             context
                 .device()
@@ -479,18 +494,33 @@ fn execute_operation(
             timeout_ms,
             poll_ms,
             offset,
+            selector,
         } => {
-            let point = wait_text(
-                context,
-                ocr,
-                running,
-                canvas,
-                &expected,
-                region,
-                timeout_ms,
-                poll_ms,
-                input_performed,
-            )?;
+            let point = match selector {
+                Some(selector) => wait_text_selected(
+                    context,
+                    ocr,
+                    running,
+                    canvas,
+                    &expected,
+                    region,
+                    timeout_ms,
+                    poll_ms,
+                    input_performed,
+                    selector,
+                )?,
+                None => wait_text(
+                    context,
+                    ocr,
+                    running,
+                    canvas,
+                    &expected,
+                    region,
+                    timeout_ms,
+                    poll_ms,
+                    input_performed,
+                )?,
+            };
             context
                 .device()
                 .click_point(point.x + offset.x, point.y + offset.y)
@@ -537,6 +567,95 @@ fn wait_template(
                 input_performed,
                 "wait_custom_template",
                 "template not found before timeout",
+            ));
+        }
+        wait_custom(
+            context,
+            running,
+            Duration::from_millis(poll_ms.max(50)),
+            input_performed,
+            "wait_custom_template",
+        )?;
+    }
+}
+
+/// 按 `order_by` 排序后取 `index` 指向的命中；越界返回 None（继续等待）。
+///
+/// 负数索引与 Python 一致：-1 是最后一个。-1 越界由 `checked_add` 兜住，
+/// 不会在 `usize` 转换时回绕成巨大下标。
+fn sorted_hits<T>(
+    mut hits: Vec<T>,
+    selector: WorkflowHitSelector,
+    geometry: impl Fn(&T) -> (i32, i32, u32, u32, f32),
+) -> Option<T> {
+    let coords = |hit: &T| {
+        let (x, y, width, height, score) = geometry(hit);
+        (
+            x,
+            y,
+            width,
+            height,
+            score,
+            u64::from(width) * u64::from(height),
+        )
+    };
+    hits.sort_by(|left, right| {
+        let (lx, ly, lw, lh, ls, larea) = coords(left);
+        let (rx, ry, rw, rh, rs, rarea) = coords(right);
+        let primary = match selector.order_by {
+            WorkflowOrderBy::Score => rs.total_cmp(&ls),
+            WorkflowOrderBy::Horizontal => lx.cmp(&rx),
+            WorkflowOrderBy::Vertical => ly.cmp(&ry),
+            WorkflowOrderBy::Area => rarea.cmp(&larea),
+        };
+        // 同分/同一行列时保持稳定顺序，避免同一画面两次匹配选到不同目标。
+        primary
+            .then_with(|| ly.cmp(&ry))
+            .then_with(|| lx.cmp(&rx))
+            .then_with(|| lw.cmp(&rw))
+            .then_with(|| lh.cmp(&rh))
+    });
+    let len = hits.len() as i64;
+    let position = if selector.index < 0 {
+        len.checked_add(selector.index)?
+    } else {
+        selector.index
+    };
+    (0..len)
+        .contains(&position)
+        .then(|| hits.swap_remove(position as usize))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_template_selected(
+    context: &mut UiRoutineContext<'_>,
+    running: &AtomicBool,
+    canvas: CustomActionCanvas,
+    template: &Path,
+    region: WorkflowRect,
+    threshold: f32,
+    timeout_ms: u64,
+    poll_ms: u64,
+    input_performed: bool,
+    selector: WorkflowHitSelector,
+) -> Result<TemplateHit, UiRoutineFailure> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        ensure_running(running, input_performed)?;
+        let image = capture_normalized(context, canvas, input_performed)?;
+        let hits = find_template_hits(&image, Some(rect(region)), template, threshold).map_err(
+            |error| observation_failure(input_performed, "match_custom_template", error),
+        )?;
+        if let Some(hit) = sorted_hits(hits, selector, |hit| {
+            (hit.x, hit.y, hit.width, hit.height, hit.score)
+        }) {
+            return Ok(hit);
+        }
+        if Instant::now() >= deadline {
+            return Err(observation_reason(
+                input_performed,
+                "wait_custom_template",
+                "selected template hit not found before timeout",
             ));
         }
         wait_custom(
@@ -688,6 +807,94 @@ fn wait_text(
                 input_performed,
                 "wait_custom_text",
                 "text not found before timeout",
+            ));
+        }
+        wait_custom(
+            context,
+            running,
+            Duration::from_millis(poll_ms.max(50)),
+            input_performed,
+            "wait_custom_text",
+        )?;
+    }
+}
+
+/// 一次 OCR 命中；坐标已换算回整帧，`confidence` 用于 `order_by: score`。
+struct TextHit {
+    point: Point,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    confidence: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_text_selected(
+    context: &mut UiRoutineContext<'_>,
+    ocr: &OcrRuntimeHandle,
+    running: &AtomicBool,
+    canvas: CustomActionCanvas,
+    expected: &str,
+    region: WorkflowRect,
+    timeout_ms: u64,
+    poll_ms: u64,
+    input_performed: bool,
+    selector: WorkflowHitSelector,
+) -> Result<Point, UiRoutineFailure> {
+    let target = normalize_lock_text(expected);
+    let region = rect(region);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        ensure_running(running, input_performed)?;
+        let image = capture_normalized(context, canvas, input_performed)?;
+        let crop = crop_canvas(&image, region)
+            .map_err(|error| observation_failure(input_performed, "crop_custom_text", error))?;
+        let lines = ocr
+            .recognize_lines(crop, OcrPriority::UiConfirmation)
+            .map_err(|error| {
+                observation_failure(input_performed, "ocr_custom_text", error.into())
+            })?;
+        // 与原有单命中路径一致：存在精确匹配时不再考虑包含匹配，
+        // 否则包含匹配会把「目标文本的邻居」也当成候选。
+        let mut exact = Vec::new();
+        let mut partial = Vec::new();
+        for line in lines {
+            let normalized = normalize_lock_text(&line.text);
+            if normalized.is_empty() {
+                continue;
+            }
+            let bbox = Rect::new(
+                region.x + line.bbox.x,
+                region.y + line.bbox.y,
+                line.bbox.width,
+                line.bbox.height,
+            );
+            let hit = TextHit {
+                point: bbox.center(),
+                x: bbox.x,
+                y: bbox.y,
+                width: bbox.width,
+                height: bbox.height,
+                confidence: line.confidence,
+            };
+            if normalized == target {
+                exact.push(hit);
+            } else if normalized.contains(&target) || target.contains(&normalized) {
+                partial.push(hit);
+            }
+        }
+        let candidates = if exact.is_empty() { partial } else { exact };
+        if let Some(hit) = sorted_hits(candidates, selector, |hit| {
+            (hit.x, hit.y, hit.width, hit.height, hit.confidence)
+        }) {
+            return Ok(hit.point);
+        }
+        if Instant::now() >= deadline {
+            return Err(observation_reason(
+                input_performed,
+                "wait_custom_text",
+                "selected text hit not found before timeout",
             ));
         }
         wait_custom(
@@ -1287,5 +1494,84 @@ mod tests {
             "默认构造的协调器不得看到共享实例的重启记录"
         );
         ocr_runtime.shutdown().unwrap();
+    }
+
+    fn template_hit(x: i32, y: i32, width: u32, height: u32, score: f32) -> TemplateHit {
+        TemplateHit {
+            kind: "template".to_string(),
+            x,
+            y,
+            width,
+            height,
+            score,
+            quality_ok: true,
+        }
+    }
+
+    fn select_template(
+        hits: Vec<TemplateHit>,
+        order_by: WorkflowOrderBy,
+        index: i64,
+    ) -> Option<TemplateHit> {
+        sorted_hits(hits, WorkflowHitSelector { order_by, index }, |hit| {
+            (hit.x, hit.y, hit.width, hit.height, hit.score)
+        })
+    }
+
+    #[test]
+    fn hit_selector_covers_every_order_and_python_negative_index() {
+        let hits = || {
+            vec![
+                template_hit(300, 40, 30, 30, 0.90),
+                template_hit(10, 200, 40, 40, 0.95),
+                template_hit(10, 100, 20, 20, 0.80),
+            ]
+        };
+        assert_eq!(
+            select_template(hits(), WorkflowOrderBy::Score, 0)
+                .unwrap()
+                .score,
+            0.95
+        );
+        assert_eq!(
+            select_template(hits(), WorkflowOrderBy::Horizontal, 0)
+                .unwrap()
+                .x,
+            10
+        );
+        assert_eq!(
+            select_template(hits(), WorkflowOrderBy::Horizontal, -1)
+                .unwrap()
+                .x,
+            300
+        );
+        assert_eq!(
+            select_template(hits(), WorkflowOrderBy::Vertical, 0)
+                .unwrap()
+                .y,
+            40
+        );
+        assert_eq!(
+            select_template(hits(), WorkflowOrderBy::Area, 0)
+                .unwrap()
+                .width,
+            40
+        );
+        assert!(select_template(hits(), WorkflowOrderBy::Score, 3).is_none());
+        assert!(select_template(hits(), WorkflowOrderBy::Score, -4).is_none());
+        assert!(select_template(Vec::new(), WorkflowOrderBy::Score, 0).is_none());
+    }
+
+    #[test]
+    fn hit_selector_ties_are_stable_across_equal_scores() {
+        let hits = vec![
+            template_hit(50, 10, 10, 10, 0.9),
+            template_hit(10, 10, 10, 10, 0.9),
+            template_hit(30, 5, 10, 10, 0.9),
+        ];
+        let first = select_template(hits.clone(), WorkflowOrderBy::Score, 0).unwrap();
+        let second = select_template(hits, WorkflowOrderBy::Score, 1).unwrap();
+        assert_eq!((first.x, first.y), (30, 5));
+        assert_eq!((second.x, second.y), (10, 10));
     }
 }

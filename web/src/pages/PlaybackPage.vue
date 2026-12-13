@@ -14,14 +14,15 @@
 
         <div class="playback-progress">
           <div class="progress-track">
-            <i :style="{ width: progressPercent + '%' }"></i>
+            <i :style="{ width: (dragging ? seekTicks / seekScale * 100 : progressPercent) + '%' }"></i>
             <input
-              v-model.number="seekPercent"
+              v-model.number="seekTicks"
               type="range"
               min="0"
-              max="1000"
+              :max="seekScale"
               step="1"
               aria-label="播放进度"
+              :aria-valuetext="`${timeText(seekPosition)} / ${timeText(duration)}`"
               :disabled="!duration"
               @input="dragging = true"
               @change="seek"
@@ -79,24 +80,20 @@
           v-model.trim="keyword"
           placeholder="歌名 / 歌手 / 关键词"
           aria-label="歌名、歌手或关键词"
-          @keydown.enter.prevent="searchCandidates"
+          @keydown.enter="onSearchEnter"
         />
-        <div class="compact-form">
-          <select v-model="source" aria-label="音源平台">
-            <option value="">不指定平台</option>
-            <option value="qqmusic">QQ音乐</option>
-            <option value="netease">网易云音乐</option>
-            <option value="bilibili">哔哩哔哩</option>
-            <option value="kugou">酷狗音乐</option>
-          </select>
-          <label class="switch-line"><input v-model="preferAccompaniment" type="checkbox" />伴奏</label>
-        </div>
+        <select v-model="source" aria-label="音源平台">
+          <option value="">不指定平台</option>
+          <option value="qqmusic">QQ音乐</option>
+          <option value="netease">网易云音乐</option>
+          <option value="bilibili">哔哩哔哩</option>
+          <option value="kugou">酷狗音乐</option>
+        </select>
         <div class="controls">
           <button class="btn primary" :disabled="busy || !keyword" @click="requestSong(false)">点歌</button>
           <button class="btn" :disabled="busy || !keyword" @click="requestSong(true)">AI 点歌</button>
           <button class="btn ghost" :disabled="busy || !keyword" @click="enqueue">加入队列</button>
-          <button class="btn ghost" :disabled="busy || !keyword" @click="searchCandidates">搜索候选</button>
-          <button class="btn ghost" :disabled="busy || !keyword || !source" @click="requestSourceSong">指定源点歌</button>
+          <button class="btn ghost" :disabled="busy || searching || !keyword" @click="searchCandidates">搜索候选</button>
           <button class="btn ghost" :disabled="busy || !keyword" @click="searchRaw">文本搜索</button>
         </div>
 
@@ -112,13 +109,16 @@
               </div>
             </div>
             <div class="candidate-actions">
-              <button class="btn small" :disabled="busy || !item.trackRef || !item.metadata" @click="playCandidate(item)">播放</button>
-              <button class="btn small ghost" :disabled="busy || !item.text" @click="testCandidate(item)">测试点歌</button>
+              <button class="btn small" :disabled="busy || !item.trackRef || !item.metadata" @click="playCandidate(item)">点播此曲</button>
             </div>
           </div>
         </div>
         <div v-if="rawSearchResult" class="result">{{ rawSearchResult }}</div>
-        <div class="config-field-hint">{{ candidateHint }}</div>
+        <div class="config-field-hint">
+          <span role="status">{{ candidateHint }}</span>
+          <br v-if="requestFeedback" />
+          <span role="status">{{ requestFeedback }}</span>
+        </div>
       </div>
     </section>
 
@@ -277,17 +277,19 @@ const player = ref(state.player || null)
 const queue = ref([])
 const keyword = ref('')
 const source = ref('')
-const preferAccompaniment = ref(false)
 const candidates = ref([])
-const candidateHint = ref('输入关键词后点「搜索候选」，再播放或测试点歌。')
+const defaultCandidateHint = '输入关键词后按回车或点「搜索候选」，再选择曲目点播。'
+const candidateHint = ref(defaultCandidateHint)
 const rawSearchResult = ref('')
-const searchVersion = ref(0)
+const requestFeedback = ref('')
+let searchVersion = 0
 const busy = ref(false)
 const searching = ref(false)
 const actionText = ref('')
 const playMode = ref('shuffle')
 const volumeDraft = ref(Number(player.value?.volume ?? 80))
-const seekPercent = ref(0)
+const seekScale = 1000
+const seekTicks = ref(0)
 const dragging = ref(false)
 const cache = ref(null)
 const history = ref([])
@@ -341,17 +343,30 @@ const progressPercent = computed(() => {
   if (!duration.value) return 0
   return Math.max(0, Math.min(100, (Number(player.value?.progress || 0) / duration.value) * 100))
 })
+const seekPosition = computed(() => duration.value * seekTicks.value / seekScale)
+
+function syncSeekTicks() {
+  seekTicks.value = Math.round(progressPercent.value * seekScale / 100)
+}
 
 const leaderboardRangeLabel = computed(() => {
   if (leaderboardDays.value === 1) return '最近 24 小时'
   return leaderboardDays.value > 0 ? `最近 ${leaderboardDays.value} 天` : '全部'
 })
 
+syncSeekTicks()
 watch(player, (value) => {
-  if (!value) return
-  if (!dragging.value) seekPercent.value = Math.round(progressPercent.value * 10)
-  if (value.volume != null && document.activeElement?.tagName !== 'INPUT') volumeDraft.value = Number(value.volume)
+  if (!dragging.value) syncSeekTicks()
+  if (value?.volume != null && document.activeElement?.tagName !== 'INPUT') volumeDraft.value = Number(value.volume)
 }, { deep: true })
+
+watch([keyword, source], () => {
+  searchVersion += 1
+  searching.value = false
+  candidates.value = []
+  candidateHint.value = defaultCandidateHint
+  rawSearchResult.value = ''
+}, { flush: 'sync' })
 
 function sourceLabel(value) {
   return sourceNames[value] || value || '未知平台'
@@ -374,8 +389,7 @@ function formatBytes(value) {
   return `${index === 0 ? Math.round(number) : number.toFixed(number >= 10 ? 1 : 2)} ${units[index]}`
 }
 function queueMeta(item) {
-  return [item.requester || item.friendUsername, sourceLabel(item.source), item.preferAccompaniment ? '伴奏' : '']
-    .filter(Boolean).join(' / ') || '普通点歌'
+  return [item.requester || item.friendUsername, sourceLabel(item.source)].filter(Boolean).join(' / ')
 }
 function cacheTitle(track) {
   return [track.title, Array.isArray(track.artists) ? track.artists.join('/') : track.artists].filter(Boolean).join(' - ')
@@ -394,13 +408,17 @@ function candidateKey(item, index) {
 }
 
 let lastReport = { at: 0, text: '' }
-function report(error) {
-  if (handleAuth(error)) return
+function report(error, feedback) {
+  if (handleAuth(error)) {
+    if (feedback) feedback.value = '访问令牌无效或已过期'
+    return
+  }
   const text = `错误：${error?.message || error}`
+  if (feedback) feedback.value = text
   const now = Date.now()
   if (text === lastReport.text && now - lastReport.at < 30000) return
   lastReport = { at: now, text }
-  actionText.value = text
+  if (!feedback) actionText.value = text
   toast(text, 'err')
 }
 function setBusy(value) {
@@ -536,8 +554,12 @@ async function setPlayMode(mode) {
   }
 }
 async function seek() {
-  if (!duration.value || busy.value) return
-  const position = duration.value * Number(seekPercent.value) / 100
+  if (!duration.value || busy.value) {
+    dragging.value = false
+    syncSeekTicks()
+    return
+  }
+  const position = seekPosition.value
   setBusy(true)
   try {
     await requestJson(`/playback/seek?position=${position.toFixed(1)}`, {})
@@ -547,6 +569,7 @@ async function seek() {
     report(error)
   } finally {
     dragging.value = false
+    syncSeekTicks()
     setBusy(false)
   }
 }
@@ -568,49 +591,33 @@ async function applyVolume() {
 function querySuffix() {
   const params = new URLSearchParams({ keyword: keyword.value })
   if (source.value) params.set('source', source.value)
-  if (preferAccompaniment.value) params.set('preferAccompaniment', '1')
   return params.toString()
 }
 async function requestSong(ai) {
   if (!keyword.value || busy.value) return
+  const path = ai ? '/ai/search' : (source.value ? '/searchSource' : '/searchPlay')
   setBusy(true)
-  actionText.value = ai ? 'AI 点歌中…' : '点歌中…'
+  requestFeedback.value = ai ? 'AI 点歌中…' : '点歌中…'
   try {
-    const result = await requestJson(`${ai ? '/ai/search' : '/searchPlay'}?${querySuffix()}`, {})
-    actionText.value = typeof result === 'string' ? result : (result?.message || '点歌请求已提交')
+    const result = await requestJson(`${path}?${querySuffix()}`, {})
+    requestFeedback.value = typeof result === 'string' ? result : (result?.message || '点歌请求已提交')
   } catch (error) {
-    report(error)
-  } finally {
-    setBusy(false)
-  }
-}
-async function requestSourceSong() {
-  if (!keyword.value || !source.value || busy.value) return
-  setBusy(true)
-  actionText.value = '指定音源点歌中…'
-  try {
-    const params = new URLSearchParams({ keyword: keyword.value, source: source.value })
-    if (preferAccompaniment.value) params.set('preferAccompaniment', '1')
-    const result = await requestJson(`/searchSource?${params}`, {})
-    actionText.value = typeof result === 'string' ? result : (result?.message || '指定音源点歌已提交')
-  } catch (error) {
-    report(error)
+    report(error, requestFeedback)
   } finally {
     setBusy(false)
   }
 }
 async function searchRaw() {
   if (!keyword.value || busy.value) return
+  const version = searchVersion
   setBusy(true)
   rawSearchResult.value = '搜索中…'
   try {
-    const params = new URLSearchParams({ keyword: keyword.value })
-    if (source.value) params.set('source', source.value)
-    const result = await getJson(`/search?${params}`)
+    const result = await getJson(`/search?${querySuffix()}`)
+    if (version !== searchVersion) return
     rawSearchResult.value = typeof result === 'string' ? result : JSON.stringify(result, null, 2)
   } catch (error) {
-    rawSearchResult.value = ''
-    report(error)
+    if (version === searchVersion) report(error, rawSearchResult)
   } finally {
     setBusy(false)
   }
@@ -618,68 +625,50 @@ async function searchRaw() {
 async function enqueue() {
   if (!keyword.value || busy.value) return
   setBusy(true)
-  actionText.value = '加入队列中…'
+  requestFeedback.value = '加入队列中…'
   try {
-    const params = new URLSearchParams({ keyword: keyword.value })
-    if (source.value) params.set('source', source.value)
-    if (preferAccompaniment.value) params.set('preferAccompaniment', '1')
-    const result = await requestJson(`/queue/add?${params}`, {})
-    actionText.value = typeof result === 'string' ? result : (result?.message || '已加入队列')
+    const result = await requestJson(`/queue/add?${querySuffix()}`, {})
+    requestFeedback.value = typeof result === 'string' ? result : (result?.message || '已加入队列')
     await loadQueue()
   } catch (error) {
-    report(error)
+    report(error, requestFeedback)
   } finally {
     setBusy(false)
   }
 }
+function onSearchEnter(event) {
+  // Enter may be confirming the current Chinese IME composition, not submitting a search.
+  if (event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  if (!event.repeat) return searchCandidates()
+}
 async function searchCandidates() {
-  if (!keyword.value || searching.value) return
-  const version = ++searchVersion.value
+  if (!keyword.value || busy.value || searching.value) return
+  const version = ++searchVersion
   searching.value = true
+  candidates.value = []
   candidateHint.value = '搜索中…'
   try {
-    const params = new URLSearchParams({ keyword: keyword.value })
-    if (source.value) params.set('source', source.value)
-    const value = await getJson(`/search/candidates?${params}`)
-    if (version !== searchVersion.value) return
+    const value = await getJson(`/search/candidates?${querySuffix()}`)
+    if (version !== searchVersion) return
     candidates.value = Array.isArray(value) ? value : []
     candidateHint.value = candidates.value.length ? `找到 ${candidates.value.length} 个候选` : '没有找到候选'
   } catch (error) {
-    if (version === searchVersion.value) {
-      candidates.value = []
-      candidateHint.value = '搜索失败'
-      report(error)
-    }
+    if (version === searchVersion) report(error, candidateHint)
   } finally {
-    searching.value = false
+    if (version === searchVersion) searching.value = false
   }
 }
 async function playCandidate(item) {
   if (busy.value || !item?.trackRef || !item?.metadata) return
   setBusy(true)
-  actionText.value = '播放候选中…'
+  requestFeedback.value = '播放候选中…'
   try {
     await requestJson('/player/play-track', { trackRef: item.trackRef, metadata: item.metadata })
-    actionText.value = `开始播放：${item.text || '候选曲目'}`
+    requestFeedback.value = `已提交点播：${item.text || '候选曲目'}`
     await loadStatus()
   } catch (error) {
-    report(error)
-  } finally {
-    setBusy(false)
-  }
-}
-async function testCandidate(item) {
-  if (busy.value || !item?.text) return
-  setBusy(true)
-  actionText.value = '测试点歌中…'
-  try {
-    const params = new URLSearchParams({ keyword: item.text })
-    const provider = item.trackRef?.key?.provider
-    if (provider) params.set('source', provider)
-    await requestJson(`/searchPlay?${params}`, {})
-    actionText.value = `已测试点歌：${item.text}`
-  } catch (error) {
-    report(error)
+    report(error, requestFeedback)
   } finally {
     setBusy(false)
   }

@@ -15,7 +15,6 @@ pub struct QueueItem {
     pub id: u64,
     pub keyword: String,
     pub source: String,
-    pub prefer_accompaniment: bool,
     pub ai_original_text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<PlayableTrack>,
@@ -36,7 +35,6 @@ impl Default for QueueItem {
             id: 0,
             keyword: String::new(),
             source: "qqmusic".to_string(),
-            prefer_accompaniment: false,
             ai_original_text: String::new(),
             track: None,
             friend_username: String::new(),
@@ -54,7 +52,7 @@ impl QueueItem {
     /// 统一规则：
     /// - 双方都是结构化曲目：精确比较 TrackKey，避免不同版本/不同音源误判；
     /// - 其余形态（至少一方是待解析项）：比较查询特征（结构化项取曲目标题、
-    ///   待解析项取 keyword），要求模糊匹配且音源、伴奏偏好一致。
+    ///   待解析项取 keyword），要求模糊匹配且音源一致。
     ///   这样结构化曲目与待解析项交叉形态不会漏去重。
     pub(crate) fn duplicates_with(&self, other: &QueueItem) -> bool {
         match (&self.track, &other.track) {
@@ -72,7 +70,6 @@ impl QueueItem {
                     .unwrap_or(other.keyword.as_str());
                 matcher::same_song_query(left_query, right_query)
                     && normalize_source(&self.source) == normalize_source(&other.source)
-                    && self.prefer_accompaniment == other.prefer_accompaniment
             }
         }
     }
@@ -149,7 +146,6 @@ impl PersistentQueue {
         let item = QueueItem {
             id,
             source: normalize_source(&item.source),
-            prefer_accompaniment: item.prefer_accompaniment,
             keyword: item.keyword,
             ai_original_text: item.ai_original_text,
             track: item.track,
@@ -529,13 +525,6 @@ mod tests {
         assert!(!queue.contains_duplicate(&QueueItem {
             keyword: "晴天".to_string(),
             source: "qqmusic".to_string(),
-            ..QueueItem::default()
-        }));
-        // 伴奏偏好不同不判重。
-        assert!(!queue.contains_duplicate(&QueueItem {
-            keyword: "晴天".to_string(),
-            source: "netease".to_string(),
-            prefer_accompaniment: true,
             ..QueueItem::default()
         }));
     }

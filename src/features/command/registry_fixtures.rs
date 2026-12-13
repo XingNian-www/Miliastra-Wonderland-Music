@@ -617,7 +617,6 @@ pub(super) fn sample_song() -> crate::features::song_request::SongCommand {
         keyword: String::new(),
         source: crate::features::song_request::SongSource::All,
         prefix: String::new(),
-        prefer_accompaniment: false,
         ai_assisted: false,
         friend_username: String::new(),
     }

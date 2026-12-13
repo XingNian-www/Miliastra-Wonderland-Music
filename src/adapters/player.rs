@@ -323,7 +323,6 @@ mod tests {
             &mut self,
             _keyword: &str,
             _source: &str,
-            _prefer_accompaniment: bool,
         ) -> Result<Option<PickedCandidate>, PlayerSearchError> {
             Ok(None)
         }

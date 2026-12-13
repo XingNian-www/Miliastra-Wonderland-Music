@@ -623,7 +623,7 @@
         {"path":"song_ai.system_prompt","effect":"idleReload","source":"db","kind":{"type":"text"},"default":"你是点歌 JSON 结构化输出助手。必须只返回合法 JSON。","nullable":false,"optionalParent":false,"group":null},
         {"path":"song_ai.recognize_prompt","effect":"idleReload","source":"db","kind":{"type":"text"},"default":"<string len=602>","nullable":false,"optionalParent":false,"group":null},
         {"path":"song_ai.match_prompt","effect":"idleReload","source":"db","kind":{"type":"text"},"default":"<string len=509>","nullable":false,"optionalParent":false,"group":null},
-        {"path":"song_ai.candidate_pick_prompt","effect":"idleReload","source":"db","kind":{"type":"text"},"default":"<string len=515>","nullable":false,"optionalParent":false,"group":null}
+        {"path":"song_ai.candidate_pick_prompt","effect":"idleReload","source":"db","kind":{"type":"text"},"default":"<string len=395>","nullable":false,"optionalParent":false,"group":null}
       ]
     },
     {

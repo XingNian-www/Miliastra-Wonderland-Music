@@ -774,15 +774,10 @@ pub(super) fn enqueue_remote_song(
 ) -> std::result::Result<String, AppError> {
     let keyword = normalize_keyword(query_value(query, "keyword"))?;
     let source = normalize_source(query_value(query, "source"))?;
-    let prefer_accompaniment = parse_bool(query_value_or(
-        query,
-        "preferAccompaniment",
-        "accompaniment",
-    ));
     state
         .application
         .commands
-        .remote_song(keyword, source, prefer_accompaniment, ai_assisted)
+        .remote_song(keyword, source, ai_assisted)
         .map_err(command_error)
 }
 
@@ -805,11 +800,6 @@ pub(super) fn queue_add(
 ) -> std::result::Result<String, AppError> {
     let keyword = normalize_keyword(query_value(query, "keyword"))?;
     let source = normalize_source(query_value(query, "source"))?;
-    let prefer = parse_bool(query_value_or(
-        query,
-        "preferAccompaniment",
-        "accompaniment",
-    ));
     let ai_original_text =
         normalize_optional_text(query_value(query, "aiOriginalText"), "aiOriginalText")?;
     let requester = requester_from_query(query)?;
@@ -817,7 +807,6 @@ pub(super) fn queue_add(
         id: 0,
         keyword,
         source,
-        prefer_accompaniment: prefer,
         ai_original_text,
         track: None,
         friend_username: String::new(),

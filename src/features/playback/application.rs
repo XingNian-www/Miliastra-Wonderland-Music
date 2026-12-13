@@ -12,7 +12,6 @@ use crate::features::reply_template::{self, ReplyTemplate, ReplyVars};
 use crate::features::song_request::{PickedCandidate, SearchCandidate};
 use crate::text::{MAX_CHAT_WIDTH, char_width, display_width};
 
-use super::matcher::same_song_query;
 use super::{
     BackgroundLyricsScope, PersonalPlaylistStart, PlaybackCommand, PlaybackNavigation,
     PlaybackOutcome, PlaybackRequest, PlaybackSnapshot, PlaybackVerification, PlayerStatus,
@@ -63,7 +62,6 @@ impl Display for PlaybackSearchFailure {
 pub(crate) struct PlaybackSelection {
     pub(crate) keyword: String,
     pub(crate) source: String,
-    pub(crate) prefer_accompaniment: bool,
     pub(crate) ai_original_text: String,
     pub(crate) track: Option<PlayableTrack>,
     pub(crate) friend_username: String,
@@ -80,7 +78,6 @@ impl PlaybackSelection {
         PlaybackRequest {
             keyword: self.keyword.clone(),
             source: self.source.clone(),
-            prefer_accompaniment: self.prefer_accompaniment,
             track: self.track.clone(),
             requester: self.requester.clone(),
             navigation: PlaybackNavigation::Normal,
@@ -381,7 +378,6 @@ pub(crate) trait PlaybackExecutionPort {
         &mut self,
         keyword: &str,
         source: &str,
-        prefer_accompaniment: bool,
     ) -> std::result::Result<Option<PickedCandidate>, PlaybackSearchFailure>;
     fn song_dedup_limited(&mut self, request: &PlaybackRequest) -> Result<bool>;
     fn play_and_verify(&mut self, request: &PlaybackRequest) -> Result<PlaybackVerification>;
@@ -1484,7 +1480,6 @@ impl PlaybackApplication {
             let request = PlaybackSelection {
                 keyword: item.keyword.clone(),
                 source: item.source.clone(),
-                prefer_accompaniment: item.prefer_accompaniment,
                 ai_original_text: item.ai_original_text.clone(),
                 track: item.track.clone(),
                 friend_username: item.friend_username.clone(),
@@ -1664,11 +1659,7 @@ impl PlaybackApplication {
             } else {
                 &selection.source
             };
-            let picked = match port.search_and_pick(
-                &selection.keyword,
-                source,
-                selection.prefer_accompaniment,
-            ) {
+            let picked = match port.search_and_pick(&selection.keyword, source) {
                 Ok(Some(picked)) => picked,
                 Ok(None) => {
                     return Ok(PlaybackCompletion::new(
@@ -2040,7 +2031,6 @@ fn pool_selection(track: &PlayableTrack) -> PlaybackSelection {
     PlaybackSelection {
         keyword,
         source: track.track_ref.key.provider.as_str().to_string(),
-        prefer_accompaniment: false,
         ai_original_text: String::new(),
         track: Some(track.clone()),
         friend_username: String::new(),
@@ -2054,34 +2044,17 @@ fn pool_selection(track: &PlayableTrack) -> PlaybackSelection {
 fn select_snapshot_candidate(
     candidates: &[SearchCandidate],
     source: &str,
-    prefer_accompaniment: bool,
     reference: &PlayableTrack,
 ) -> Option<SearchCandidate> {
-    let source_candidates = candidates
+    candidates
         .iter()
         .filter(|candidate| candidate.track_ref.key.provider.as_str() == source)
         .filter(|candidate| {
             candidate.eligibility != crate::features::song_request::CandidateEligibility::Ineligible
         })
         .filter(|candidate| candidate_matches_reference(candidate, reference))
-        .cloned()
-        .collect::<Vec<_>>();
-    if source_candidates.is_empty() {
-        return None;
-    }
-    let accompaniment = source_candidates
-        .iter()
-        .filter(|candidate| is_accompaniment_candidate(&candidate.text))
-        .cloned()
-        .collect::<Vec<_>>();
-    let comparable = if prefer_accompaniment && !accompaniment.is_empty() {
-        accompaniment
-    } else {
-        source_candidates
-    };
-    comparable
-        .into_iter()
         .max_by_key(|candidate| candidate.eligibility.preference_rank())
+        .cloned()
 }
 
 /// 个人歌单「本轮已尝试」的稳定键：优先曲目身份，退化为关键词。
@@ -2100,37 +2073,28 @@ fn alternate_snapshot_candidates(request: &PlaybackRequest) -> Vec<SearchCandida
         .into_iter()
         .filter(|provider| *provider != reference.track_ref.key.provider)
         .filter_map(|provider| {
-            select_snapshot_candidate(
-                &request.candidate_snapshot,
-                provider.as_str(),
-                request.prefer_accompaniment,
-                reference,
-            )
+            select_snapshot_candidate(&request.candidate_snapshot, provider.as_str(), reference)
         })
         .collect::<Vec<_>>();
-    candidates.sort_by_key(|candidate| {
-        std::cmp::Reverse((
-            request.prefer_accompaniment && is_accompaniment_candidate(&candidate.text),
-            candidate.eligibility.preference_rank(),
-        ))
-    });
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.eligibility.preference_rank()));
     candidates
 }
 
 fn candidate_matches_reference(candidate: &SearchCandidate, reference: &PlayableTrack) -> bool {
-    if !same_song_query(&candidate.metadata.title, &reference.metadata.title) {
+    let normalize = miliastra_kernel::text::normalize_folded;
+    let title = normalize(&reference.metadata.title);
+    if title.is_empty() || normalize(&candidate.metadata.title) != title {
         return false;
     }
-    if candidate.metadata.artists.is_empty() || reference.metadata.artists.is_empty() {
-        return false;
-    }
-    if !candidate.metadata.artists.iter().any(|candidate_artist| {
-        reference
-            .metadata
-            .artists
+    let artist_set = |artists: &[String]| {
+        artists
             .iter()
-            .any(|reference_artist| same_song_query(candidate_artist, reference_artist))
-    }) {
+            .map(|name| normalize(name))
+            .filter(|name| !name.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let artists = artist_set(&reference.metadata.artists);
+    if artists.is_empty() || artist_set(&candidate.metadata.artists) != artists {
         return false;
     }
     match (
@@ -2143,12 +2107,6 @@ fn candidate_matches_reference(candidate: &SearchCandidate, reference: &Playable
         }
         _ => true,
     }
-}
-
-fn is_accompaniment_candidate(text: &str) -> bool {
-    ["伴奏", "纯音乐", "instrumental", "karaoke", "off vocal"]
-        .iter()
-        .any(|word| text.to_ascii_lowercase().contains(word))
 }
 
 fn request_source(request: &PlaybackRequest) -> &str {
@@ -2526,7 +2484,6 @@ mod tests {
             &mut self,
             _keyword: &str,
             _source: &str,
-            _prefer_accompaniment: bool,
         ) -> std::result::Result<Option<PickedCandidate>, PlaybackSearchFailure> {
             unreachable!("queued items already have URIs")
         }
@@ -2610,7 +2567,6 @@ mod tests {
             &mut self,
             _keyword: &str,
             _source: &str,
-            _prefer_accompaniment: bool,
         ) -> std::result::Result<Option<PickedCandidate>, PlaybackSearchFailure> {
             unreachable!("the queued item already has a URI")
         }
@@ -3042,10 +2998,19 @@ mod tests {
         let reference = test_track("miliastra://track/qqmusic/original", "目标歌曲 - 原歌手");
         let candidates = vec![
             test_candidate("无关歌曲 - 其他歌手", "miliastra://track/netease/wrong"),
+            test_candidate(
+                "目标歌曲续篇 - 原歌手",
+                "miliastra://track/netease/wrong-title",
+            ),
+            test_candidate(
+                "目标歌曲 - 原歌手合唱团",
+                "miliastra://track/netease/wrong-artist",
+            ),
             test_candidate("目标歌曲 - 原歌手", "miliastra://track/netease/right"),
         ];
 
-        let selected = select_snapshot_candidate(&candidates, "netease", false, &reference)
+        assert!(select_snapshot_candidate(&candidates[..3], "netease", &reference).is_none());
+        let selected = select_snapshot_candidate(&candidates, "netease", &reference)
             .expect("matching structured candidate");
 
         assert_eq!(selected.track_ref.key.id, "right");
@@ -3563,7 +3528,6 @@ mod tests {
             &mut self,
             _keyword: &str,
             _source: &str,
-            _prefer_accompaniment: bool,
         ) -> std::result::Result<Option<PickedCandidate>, PlaybackSearchFailure> {
             unreachable!("navigation target already has a URI")
         }
@@ -3838,7 +3802,6 @@ mod tests {
             &mut self,
             _keyword: &str,
             _source: &str,
-            _prefer_accompaniment: bool,
         ) -> std::result::Result<Option<PickedCandidate>, PlaybackSearchFailure> {
             unreachable!("source switch uses the candidate snapshot")
         }
@@ -3889,7 +3852,6 @@ mod tests {
             &mut self,
             _keyword: &str,
             _source: &str,
-            _prefer_accompaniment: bool,
         ) -> std::result::Result<Option<PickedCandidate>, PlaybackSearchFailure> {
             unreachable!("fallback uses the saved snapshot without searching again")
         }
@@ -4152,7 +4114,6 @@ mod tests {
             &mut self,
             _keyword: &str,
             _source: &str,
-            _prefer_accompaniment: bool,
         ) -> std::result::Result<Option<PickedCandidate>, PlaybackSearchFailure> {
             unreachable!("this port is only used for reply assertions")
         }
@@ -4796,7 +4757,6 @@ mod tests {
         PlaybackRequest {
             keyword: keyword.to_string(),
             source: "qqmusic".to_string(),
-            prefer_accompaniment: false,
             track: Some(test_track(
                 &format!("miliastra://track/qqmusic/{keyword}"),
                 &format!("{keyword} - 歌手"),
@@ -5037,7 +4997,6 @@ mod tests {
             &mut self,
             keyword: &str,
             _source: &str,
-            _prefer_accompaniment: bool,
         ) -> std::result::Result<Option<PickedCandidate>, PlaybackSearchFailure> {
             Ok(Some(PickedCandidate::new(
                 test_candidate(
@@ -5072,7 +5031,6 @@ mod tests {
         let selection = PlaybackSelection {
             keyword: "晴天".to_string(),
             source: "qqmusic".to_string(),
-            prefer_accompaniment: false,
             ai_original_text: String::new(),
             track: None,
             friend_username: String::new(),
@@ -5109,7 +5067,6 @@ mod tests {
             &mut self,
             _keyword: &str,
             _source: &str,
-            _prefer_accompaniment: bool,
         ) -> std::result::Result<Option<PickedCandidate>, PlaybackSearchFailure> {
             Ok(None)
         }

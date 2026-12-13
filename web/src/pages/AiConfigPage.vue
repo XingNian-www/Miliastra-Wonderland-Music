@@ -72,6 +72,7 @@
                     @invalid="(message) => setInvalid(field, message)"
                   />
                   <select
+                    :aria-label="`从目录选择${field.label}`"
                     :disabled="ttsCatalog.loading || !ttsOptionsFor(field).length"
                     @change="pickTtsOption(field, $event)"
                   >
@@ -95,13 +96,13 @@
             <div class="config-field-side">
               <span class="config-effect" :class="effectClass(field)">{{ effectText(field.effect) }}</span>
               <button
-                v-if="hasDefault(field) || isSecretField(field)"
+                v-if="hasDefault(field)"
                 class="btn small ghost"
                 type="button"
-                :title="resetActionTitle(field)"
+                title="恢复为 schema 默认值（尚未保存）"
                 @click="resetField(field)"
               >
-                {{ resetActionLabel(field) }}
+                恢复默认
               </button>
             </div>
             <div class="config-field-foot">
@@ -160,7 +161,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { requestJson } from '../api.js'
 import { clearDirty, nestedCloneSet, nestedGet, saveSections, state, loadConfig, toast } from '../store.js'
 import { stripSecretMask } from '../util/format.js'
-import { isSecretField, secretClearValue } from '../util/configSchema.js'
+import { isSecretField } from '../util/configSchema.js'
 import FieldControl from '../components/FieldControl.vue'
 import FieldError from '../components/FieldError.vue'
 import AiMemoryPanel from '../components/AiMemoryPanel.vue'
@@ -202,7 +203,17 @@ function schemaSection(name) {
 }
 
 const currentSection = computed(() => schemaSection(activeSection.value))
-const currentFields = computed(() => (currentSection.value && currentSection.value.fields) || [])
+const voicePath = 'tts.reference_id'
+const legacyVoicePath = 'tts.voice'
+const currentFields = computed(() => {
+  const fields = currentSection.value?.fields || []
+  if (!fields.some((field) => field.path === voicePath)) return fields
+  return fields.filter((field) => field.path !== legacyVoicePath).map((field) => (
+    field.path === voicePath
+      ? { ...field, label: 'TTS 音色', hint: '可输入音色 ID 或从目录选择。留空时不指定音色。' }
+      : field
+  ))
+})
 
 const groupedFields = computed(() => {
   const groups = new Map()
@@ -284,6 +295,9 @@ function fieldValue(field) {
   const section = sections[sectionNameFor(field)]
   const rest = pathSegments(field).slice(1).join('.')
   const value = rest ? nestedGet(section, rest) : section
+  if (field.path === voicePath) {
+    return String(value ?? '').trim() || String(section?.voice ?? '').trim()
+  }
   // 与 ConfigPage 一致：缺失值先按 schema 默认展示，但不写入草稿；
   // 只有用户真正改动该字段时才会被提交。
   if (value !== undefined) return value
@@ -301,6 +315,10 @@ function updateField(field, value) {
     return
   }
   nestedCloneSet(sections[sectionName], rest, value)
+  // 用户操作统一音色字段后，不可再回退到被隐藏的旧音色。
+  if (field.path === voicePath && Object.hasOwn(sections[sectionName], 'voice')) {
+    sections[sectionName].voice = ''
+  }
   syncStoreDirty()
   clearLocalError(field.path)
   if (state.fieldErrors[field.path]) {
@@ -329,31 +347,14 @@ function errorFor(field) {
 }
 
 function hasDefault(field) {
-  return field.default !== undefined && field.default !== null && field.source !== 'bootstrap'
-}
-
-function resetActionLabel(field) {
-  return isSecretField(field) ? '清除' : '恢复默认'
-}
-
-function resetActionTitle(field) {
-  return isSecretField(field)
-    ? '标记清除已保存的密钥（保存后生效；空串只会被后端当成保留旧值）'
-    : '恢复为 schema 默认值（尚未保存）'
+  return !isSecretField(field) && field.default !== undefined && field.default !== null && field.source !== 'bootstrap'
 }
 
 function resetField(field) {
-  const secret = isSecretField(field)
-  // secret 字段即使没有 schema 默认值也必须能清除；非 secret 仍只在有默认值时显示。
-  if (!secret && !hasDefault(field)) return
+  if (!hasDefault(field)) return
   const label = field.label || field.path
-  const prompt = secret
-    ? `将「${label}」标记为清除已保存的密钥？保存后才会清空。`
-    : `将「${label}」恢复为 schema 默认值（尚未保存）？`
-  if (!window.confirm(prompt)) return
-  // 后端只认 {"__clear__": true}：写空串会被当成「保留旧值」，看起来恢复默认实际没生效。
-  updateField(field, secret ? secretClearValue() : clone(field.default))
-  if (secret) toast('已标记清除该密钥，保存后生效', 'ok')
+  if (!window.confirm(`将「${label}」恢复为 schema 默认值（尚未保存）？`)) return
+  updateField(field, clone(field.default))
 }
 
 function kindOf(field) {

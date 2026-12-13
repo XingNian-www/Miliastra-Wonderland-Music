@@ -267,16 +267,15 @@ impl PlayerSearchPort for NativePlaybackAdapter {
         &mut self,
         keyword: &str,
         source: &str,
-        prefer_accompaniment: bool,
     ) -> Result<Option<PickedCandidate>, PlayerSearchError> {
         let candidates = self.search_candidates(keyword, source)?;
-        Ok(pick_playable_candidate(candidates, prefer_accompaniment))
+        Ok(pick_playable_candidate(keyword, candidates))
     }
 }
 
 fn pick_playable_candidate(
+    keyword: &str,
     candidates: Vec<SearchCandidate>,
-    prefer_accompaniment: bool,
 ) -> Option<PickedCandidate> {
     // 搜索已按账号凭据校准 VIP 状态，推荐和手选必须共享同一份可用候选。
     let playable = candidates
@@ -288,17 +287,52 @@ fn pick_playable_candidate(
             )
         })
         .collect::<Vec<_>>();
-    let preferred = if prefer_accompaniment {
-        playable
-            .iter()
-            .find(|candidate| is_accompaniment(&candidate.text))
-            .cloned()
-            .or_else(|| playable.first().cloned())
-    } else {
-        playable.first().cloned()
-    };
+    // 平台可能先返回推广、同一歌手的热门歌等。默认项必须有匹配证据；
+    // 保留候选原顺序，避免改变用户已看到的手选序号。
+    let keyword = keyword.trim();
+    let bvid = playable
+        .iter()
+        .any(|item| item.track_ref.key.provider == ProviderId::Bilibili)
+        .then(|| miliastra_playback::bilibili_normalize_bvid(keyword))
+        .flatten();
+    let candidate = playable
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let key = &item.track_ref.key;
+            let metadata = &item.metadata;
+            let score = if keyword == key.id
+                || keyword == key.to_string()
+                || (key.provider == ProviderId::Bilibili
+                    && bvid.as_deref() == Some(key.id.as_str()))
+            {
+                2.0
+            } else {
+                let score = miliastra_playback::keyword_match_score(
+                    keyword,
+                    &metadata.title,
+                    &metadata.artists,
+                );
+                // 只匹配到歌手、没匹配到歌名时，不能随便播这位歌手的一首歌。
+                if miliastra_playback::keyword_match_score(keyword, &metadata.title, &[]) == 0.0
+                    && metadata.artists.iter().any(|artist| {
+                        miliastra_playback::keyword_match_score(keyword, artist, &[]) > 0.0
+                    })
+                {
+                    0.0
+                } else {
+                    score
+                }
+            };
+            (score > 0.0).then_some((score, std::cmp::Reverse(index), item))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))?
+        .2
+        .clone();
     let formatted = format_candidates(&playable);
-    preferred.map(|candidate| PickedCandidate::with_snapshot(candidate, playable, formatted))
+    Some(PickedCandidate::with_snapshot(
+        candidate, playable, formatted,
+    ))
 }
 
 fn providers(source: &str) -> Result<Vec<ProviderId>, PlayerSearchError> {
@@ -330,11 +364,6 @@ fn format_candidates(candidates: &[SearchCandidate]) -> String {
         .map(|(index, candidate)| format!("{}. {}", index + 1, candidate.text))
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn is_accompaniment(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    text.contains("伴奏") || text.contains("instrumental") || text.contains("karaoke")
 }
 
 fn transport_state(state: EngineState) -> Option<TransportState> {
@@ -399,16 +428,20 @@ mod tests {
         .into_iter()
         .enumerate()
         .map(|(index, eligibility)| {
-            let mut candidate = test_candidate(
-                &format!("candidate-{index}"),
-                &format!("miliastra://track/qqmusic/{index}"),
-            );
+            let text = if index == 5 {
+                format!("candidate-{index} (Instrumental)")
+            } else {
+                format!("candidate-{index}")
+            };
+            let mut candidate =
+                test_candidate(&text, &format!("miliastra://track/qqmusic/{index}"));
             candidate.eligibility = eligibility;
             candidate
         })
         .collect();
 
-        let picked = pick_playable_candidate(candidates, false).expect("playable candidates");
+        let picked =
+            pick_playable_candidate("candidate-1", candidates).expect("playable candidates");
 
         assert_eq!(picked.candidate.track_ref.key.id, "1");
         assert_eq!(
@@ -421,9 +454,21 @@ mod tests {
         );
         assert_eq!(
             picked.formatted_candidates,
-            "1. candidate-1\n2. candidate-5"
+            "1. candidate-1\n2. candidate-5 (Instrumental)"
         );
         assert_eq!(picked.candidate_snapshot[0], picked.candidate);
+    }
+
+    #[test]
+    fn default_pick_uses_relevance_not_provider_order() {
+        let unrelated = test_candidate("Other Track - Artist X", "miliastra://track/qqmusic/1");
+        let target = test_candidate("Target Track - Artist Y", "miliastra://track/qqmusic/2");
+        let pick =
+            pick_playable_candidate("Target Track", vec![unrelated.clone(), target]).unwrap();
+        assert_eq!(pick.candidate.track_ref.key.id, "2");
+        assert_eq!(pick.candidate_snapshot[0], unrelated);
+        assert!(pick_playable_candidate("Target Track", vec![unrelated.clone()]).is_none());
+        assert!(pick_playable_candidate("Artist X", vec![unrelated]).is_none());
     }
 
     #[test]

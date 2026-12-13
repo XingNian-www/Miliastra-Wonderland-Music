@@ -642,6 +642,10 @@
           "count": 14
         },
         {
+          "path": "src/config/migrations.rs",
+          "count": 1
+        },
+        {
           "path": "src/config/store/mod.rs",
           "count": 1
         },
@@ -2008,11 +2012,11 @@
       "pub_items": 8
     },
     "src/adapters/native_playback.rs": {
-      "lines": 494,
+      "lines": 539,
       "pub_items": 3
     },
     "src/adapters/player.rs": {
-      "lines": 527,
+      "lines": 526,
       "pub_items": 2
     },
     "src/adapters/native_playback/volume_smoother.rs": {
@@ -2068,7 +2072,7 @@
       "pub_items": 14
     },
     "src/composition/application/diagnostics.rs": {
-      "lines": 648,
+      "lines": 645,
       "pub_items": 1
     },
     "src/composition/application/external_chat.rs": {
@@ -2088,7 +2092,7 @@
       "pub_items": 5
     },
     "src/composition/application/playback.rs": {
-      "lines": 700,
+      "lines": 699,
       "pub_items": 5
     },
     "src/composition/application/playlist_window.rs": {
@@ -2108,7 +2112,7 @@
       "pub_items": 34
     },
     "src/composition/application/song_request_port.rs": {
-      "lines": 251,
+      "lines": 250,
       "pub_items": 0
     },
     "src/composition/application/startup.rs": {
@@ -2152,7 +2156,7 @@
       "pub_items": 11
     },
     "src/config/migrations.rs": {
-      "lines": 1321,
+      "lines": 1381,
       "pub_items": 10
     },
     "src/config/mod.rs": {
@@ -2272,7 +2276,7 @@
       "pub_items": 30
     },
     "src/debug/sandbox.rs": {
-      "lines": 483,
+      "lines": 484,
       "pub_items": 9
     },
     "src/debug/sandbox_journal.rs": {
@@ -2280,7 +2284,7 @@
       "pub_items": 8
     },
     "src/debug/sandbox_runner.rs": {
-      "lines": 4492,
+      "lines": 4482,
       "pub_items": 51
     },
     "src/debug/sandbox_store.rs": {
@@ -2324,7 +2328,7 @@
       "pub_items": 23
     },
     "src/features/custom_workflow.rs": {
-      "lines": 2479,
+      "lines": 2639,
       "pub_items": 30
     },
     "src/features/emoji.rs": {
@@ -2468,7 +2472,7 @@
       "pub_items": 15
     },
     "src/features/command/registry_fixtures.rs": {
-      "lines": 629,
+      "lines": 628,
       "pub_items": 9
     },
     "src/features/hall/state.rs": {
@@ -2476,15 +2480,15 @@
       "pub_items": 11
     },
     "src/features/playback/application.rs": {
-      "lines": 5157,
+      "lines": 5114,
       "pub_items": 39
     },
     "src/features/playback/controller.rs": {
-      "lines": 5911,
+      "lines": 5902,
       "pub_items": 42
     },
     "src/features/playback/dedup.rs": {
-      "lines": 317,
+      "lines": 316,
       "pub_items": 6
     },
     "src/features/playback/format.rs": {
@@ -2496,15 +2500,15 @@
       "pub_items": 1
     },
     "src/features/playback/mod.rs": {
-      "lines": 1837,
+      "lines": 1835,
       "pub_items": 65
     },
     "src/features/playback/queue.rs": {
-      "lines": 601,
+      "lines": 590,
       "pub_items": 16
     },
     "src/features/playback/state.rs": {
-      "lines": 2464,
+      "lines": 2526,
       "pub_items": 52
     },
     "src/features/reply_template/card_games.rs": {
@@ -2564,11 +2568,11 @@
       "pub_items": 58
     },
     "src/features/song_request/ai.rs": {
-      "lines": 1037,
-      "pub_items": 13
+      "lines": 1041,
+      "pub_items": 15
     },
     "src/features/song_request/application.rs": {
-      "lines": 5366,
+      "lines": 5281,
       "pub_items": 17
     },
     "src/features/song_request/commands.rs": {
@@ -2576,7 +2580,7 @@
       "pub_items": 7
     },
     "src/features/song_request/mod.rs": {
-      "lines": 460,
+      "lines": 468,
       "pub_items": 19
     },
     "src/features/song_request/review.rs": {
@@ -2612,7 +2616,7 @@
       "pub_items": 43
     },
     "src/interfaces/chat.rs": {
-      "lines": 1227,
+      "lines": 1215,
       "pub_items": 11
     },
     "src/interfaces/hotkeys.rs": {
@@ -2624,15 +2628,15 @@
       "pub_items": 4
     },
     "src/interfaces/tui.rs": {
-      "lines": 495,
+      "lines": 492,
       "pub_items": 6
     },
     "src/interfaces/chat/router.rs": {
-      "lines": 1887,
+      "lines": 1889,
       "pub_items": 11
     },
     "src/interfaces/http/facade.rs": {
-      "lines": 1718,
+      "lines": 1703,
       "pub_items": 16
     },
     "src/interfaces/http/mod.rs": {
@@ -2644,15 +2648,15 @@
       "pub_items": 3
     },
     "src/interfaces/http/ports.rs": {
-      "lines": 664,
+      "lines": 663,
       "pub_items": 25
     },
     "src/interfaces/http/protocol.rs": {
-      "lines": 2185,
+      "lines": 2174,
       "pub_items": 12
     },
     "src/interfaces/http/tools.rs": {
-      "lines": 151,
+      "lines": 150,
       "pub_items": 5
     },
     "src/interfaces/http/routes/ai.rs": {
@@ -2684,11 +2688,11 @@
       "pub_items": 8
     },
     "src/interfaces/http/routes/playback.rs": {
-      "lines": 957,
+      "lines": 946,
       "pub_items": 42
     },
     "src/interfaces/http/routes/system.rs": {
-      "lines": 682,
+      "lines": 671,
       "pub_items": 42
     },
     "src/interfaces/http/routes/tasks_chat.rs": {
@@ -2792,7 +2796,7 @@
       "pub_items": 19
     },
     "src/runtime/monitor.rs": {
-      "lines": 926,
+      "lines": 932,
       "pub_items": 17
     },
     "src/runtime/ocr.rs": {
@@ -2804,7 +2808,7 @@
       "pub_items": 30
     },
     "src/runtime/player_io.rs": {
-      "lines": 3534,
+      "lines": 3509,
       "pub_items": 85
     },
     "src/runtime/recovery.rs": {
@@ -2860,7 +2864,7 @@
       "pub_items": 5
     },
     "src/runtime/player_io/control_lane.rs": {
-      "lines": 519,
+      "lines": 518,
       "pub_items": 12
     },
     "src/test_support/corpus.rs": {
@@ -2900,11 +2904,11 @@
       "pub_items": 8
     },
     "src/ui/plan.rs": {
-      "lines": 113,
-      "pub_items": 6
+      "lines": 137,
+      "pub_items": 8
     },
     "src/ui/routines/custom_action.rs": {
-      "lines": 1291,
+      "lines": 1577,
       "pub_items": 10
     },
     "src/ui/routines/friend_delivery.rs": {

@@ -559,7 +559,11 @@ fn v3_dirty_fixture_opens_with_two_quarantine_entries() {
 
     let store = ConfigStore::open(&database_path, &root, test_bootstrap(&database_path)).unwrap();
     assert_eq!(stored_schema_version(&database_path), CONFIG_SCHEMA_VERSION);
-    assert_eq!(store.current_revision().unwrap(), 1, "平滑迁移不重置配置");
+    assert_eq!(
+        store.current_revision().unwrap(),
+        2,
+        "内置选歌提示词的内容迁移应新增一条配置版本"
+    );
     store.load_full().unwrap();
     drop(store);
 

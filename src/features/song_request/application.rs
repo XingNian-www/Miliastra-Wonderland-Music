@@ -287,7 +287,6 @@ pub(crate) trait SongRequestPort {
         &self,
         keyword: &str,
         source: &str,
-        prefer_accompaniment: bool,
     ) -> std::result::Result<Option<PickedCandidate>, SongSearchFailure>;
 
     fn playback_queue(&self) -> Result<Vec<QueueItem>>;
@@ -307,7 +306,6 @@ pub(crate) trait SongRequestAiGateway: Send + Sync {
     fn rewrite_song_search(
         &self,
         _request: &str,
-        _prefer_accompaniment: bool,
         _candidates: &[SearchCandidate],
     ) -> Result<Option<String>> {
         Ok(None)
@@ -315,7 +313,6 @@ pub(crate) trait SongRequestAiGateway: Send + Sync {
     fn pick_song_candidate(
         &self,
         request: &str,
-        prefer_accompaniment: bool,
         candidates: &[SearchCandidate],
     ) -> Result<AiCandidatePickResult>;
 }
@@ -323,10 +320,9 @@ pub(crate) trait SongRequestAiGateway: Send + Sync {
 pub(crate) fn select_ai_candidate(
     ai: &dyn SongRequestAiGateway,
     request: &str,
-    prefer_accompaniment: bool,
     candidates: &[SearchCandidate],
 ) -> Result<(SearchCandidate, AiCandidatePickResult)> {
-    let pick = ai.pick_song_candidate(request, prefer_accompaniment, candidates)?;
+    let pick = ai.pick_song_candidate(request, candidates)?;
     let candidate = pick
         .index
         .checked_sub(1)
@@ -340,10 +336,9 @@ impl SongRequestAiGateway for AiClient {
     fn rewrite_song_search(
         &self,
         request: &str,
-        prefer_accompaniment: bool,
         candidates: &[SearchCandidate],
     ) -> Result<Option<String>> {
-        AiClient::rewrite_song_search(self, request, prefer_accompaniment, candidates)
+        AiClient::rewrite_song_search(self, request, candidates)
     }
     fn enabled(&self) -> bool {
         AiClient::enabled(self)
@@ -352,10 +347,9 @@ impl SongRequestAiGateway for AiClient {
     fn pick_song_candidate(
         &self,
         request: &str,
-        prefer_accompaniment: bool,
         candidates: &[SearchCandidate],
     ) -> Result<AiCandidatePickResult> {
-        AiClient::pick_song_candidate(self, request, prefer_accompaniment, candidates)
+        AiClient::pick_song_candidate(self, request, candidates)
     }
 }
 
@@ -383,7 +377,6 @@ impl SongReviewGateway for SongReviewClient {
 pub(crate) struct ResolvedSongRequest {
     pub(crate) keyword: String,
     pub(crate) source: String,
-    pub(crate) prefer_accompaniment: bool,
     pub(crate) ai_original_text: String,
     pub(crate) track: Option<PlayableTrack>,
     pub(crate) friend_username: String,
@@ -395,14 +388,13 @@ pub(crate) struct ResolvedSongRequest {
 impl ResolvedSongRequest {
     /// 装配候选结果：把「所有选歌路径都一样」的字段集中在一处。
     ///
-    /// 原来 11 处结构体字面量各抄一遍 prefer_accompaniment / requester /
+    /// 原来多处结构体字面量各抄一遍 requester /
     /// console_bypass_dedup / friend_username，任何一处漏改就会让某条选歌路径
     /// 丢失展示名或去重标记。差异字段由调用方显式覆盖。
     fn base(song: &SongCommand, friend_username: String) -> Self {
         Self {
             keyword: song.keyword.clone(),
             source: song.source.as_str().to_owned(),
-            prefer_accompaniment: song.prefer_accompaniment,
             ai_original_text: String::new(),
             track: None,
             friend_username,
@@ -424,7 +416,6 @@ impl ResolvedSongRequest {
         PlaybackSelection {
             keyword: self.keyword.clone(),
             source: self.source.clone(),
-            prefer_accompaniment: self.prefer_accompaniment,
             ai_original_text: self.ai_original_text.clone(),
             track: self.track.clone(),
             friend_username: self.friend_username.clone(),
@@ -953,54 +944,29 @@ impl SongRequestExecution<'_> {
             .collect();
         // 版权或账号限制不是点歌语义错误，不能借改写绕过限制。
         if candidates.merged.is_empty() || !usable.is_empty() {
-            match self
-                .ai
-                .rewrite_song_search(&song.keyword, song.prefer_accompaniment, &usable)
-            {
+            match self.ai.rewrite_song_search(&song.keyword, &usable) {
                 Ok(Some(query)) => {
-                    if let Some(mut query) =
-                        super::ai::validated_search_rewrite(&song.keyword, &query)
+                    if let Some(query) = super::ai::validated_search_rewrite(&song.keyword, &query)
                     {
-                        let lower = query.to_lowercase();
-                        if song.prefer_accompaniment
-                            && ![
-                                "伴奏",
-                                "伴唱",
-                                "instrumental",
-                                "karaoke",
-                                "inst.",
-                                "ktv",
-                                "minus one",
-                            ]
-                            .iter()
-                            .any(|term| lower.contains(term))
-                        {
-                            query.push_str(" 伴奏");
-                        }
-                        if let Some(query) =
-                            super::ai::validated_search_rewrite(&song.keyword, &query)
-                        {
-                            self.reply_template(
-                                &crate::features::reply_template::song::SONG[5],
-                                &crate::features::reply_template::ReplyVars::new()
-                                    .with("标签", label.clone())
-                                    .with("搜索词", query.clone()),
-                            )?;
-                            match self.search_ai_candidates(&query, search_source, allow_bilibili) {
-                                Ok(second) => {
-                                    candidates =
-                                        SongSearchCandidates::merge_rounds(candidates, second)
-                                }
-                                Err(error) => {
-                                    log::warn!(
-                                        "AI 点歌的二次搜索失败，保留首次搜索的候选继续：{error}"
-                                    );
-                                    self.reply_template(
-                                        &crate::features::reply_template::song::SONG[6],
-                                        &crate::features::reply_template::ReplyVars::new()
-                                            .with("标签", label.clone()),
-                                    )?;
-                                }
+                        self.reply_template(
+                            &crate::features::reply_template::song::SONG[5],
+                            &crate::features::reply_template::ReplyVars::new()
+                                .with("标签", label.clone())
+                                .with("搜索词", query.clone()),
+                        )?;
+                        match self.search_ai_candidates(&query, search_source, allow_bilibili) {
+                            Ok(second) => {
+                                candidates = SongSearchCandidates::merge_rounds(candidates, second)
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    "AI 点歌的二次搜索失败，保留首次搜索的候选继续：{error}"
+                                );
+                                self.reply_template(
+                                    &crate::features::reply_template::song::SONG[6],
+                                    &crate::features::reply_template::ReplyVars::new()
+                                        .with("标签", label.clone()),
+                                )?;
                             }
                         }
                     }
@@ -1035,7 +1001,6 @@ impl SongRequestExecution<'_> {
         let (candidate, pick) = match select_ai_candidate(
             self.ai,
             &song.keyword,
-            song.prefer_accompaniment,
             &candidates.merged,
         ) {
             Ok(result) => result,
@@ -1075,10 +1040,7 @@ impl SongRequestExecution<'_> {
                 .filter(|item| is_playable_candidate(item))
                 .cloned()
                 .collect();
-            match self
-                .ai
-                .pick_song_candidate(&song.keyword, song.prefer_accompaniment, &online)
-            {
+            match self.ai.pick_song_candidate(&song.keyword, &online) {
                 Ok(result) => Some(result.score),
                 Err(error) => {
                     log::warn!(
@@ -1089,12 +1051,7 @@ impl SongRequestExecution<'_> {
             }
         };
         let local_offer = online_score.and_then(|online_score| {
-            self.local_library_offer(
-                &song.keyword,
-                song.prefer_accompaniment,
-                &candidates,
-                online_score,
-            )
+            self.local_library_offer(&song.keyword, &candidates, online_score)
         });
         let selection = selection_candidates(&candidates.online, &candidates.local);
         // @本地 只出现在下面那条本地推荐里，不在这里重复列出。
@@ -1106,17 +1063,21 @@ impl SongRequestExecution<'_> {
         if let Some(offer) = &local_offer {
             messages.push(local_library_line(&label, &offer[0]));
         }
-        // 已经给出本地推荐时超时按跳过处理：在线分数本来就低，不能替用户自动播放。
+        // AI 必须返回索引，不代表它找到了对应的歌。低置信度只提供显式选择，
+        // 即使没有本地曲库可推荐，也不能把无人回应当成确认。
+        let timeout_confirms = local_offer.is_none() && pick.score >= 0.6;
         let decision = self.prompt_candidate_decision(
             &messages,
             &selection,
             false,
             false,
             local_offer.is_some(),
-            local_offer.is_none(),
+            timeout_confirms,
         )?;
         let candidate = match decision {
-            SongRequestDecision::Confirm | SongRequestDecision::Timeout => candidate,
+            SongRequestDecision::Confirm => candidate,
+            SongRequestDecision::Timeout if timeout_confirms => candidate,
+            SongRequestDecision::Timeout => return Ok(None),
             SongRequestDecision::SelectIndex(index) => match selection.get(index - 1).cloned() {
                 Some(candidate) => candidate,
                 None => {
@@ -1185,11 +1146,7 @@ impl SongRequestExecution<'_> {
             if !self.require_source(source)? {
                 return Ok(None);
             }
-            let picked = match self.port.search_and_pick(
-                &request.keyword,
-                source,
-                request.prefer_accompaniment,
-            ) {
+            let picked = match self.port.search_and_pick(&request.keyword, source) {
                 Ok(picked) => picked,
                 Err(error) => {
                     self.report_player_search_failure(
@@ -1219,7 +1176,6 @@ impl SongRequestExecution<'_> {
                         return Ok(Some(ResolvedSongRequest {
                             keyword: candidate.text.clone(),
                             source: source.to_string(),
-                            prefer_accompaniment: request.prefer_accompaniment,
                             ai_original_text: String::new(),
                             track: Some(candidate.playable_track()),
                             friend_username: request.friend_username.clone(),
@@ -1293,7 +1249,6 @@ impl SongRequestExecution<'_> {
                             return Ok(Some(ResolvedSongRequest {
                                 keyword: selected.text.clone(),
                                 source: String::new(),
-                                prefer_accompaniment: request.prefer_accompaniment,
                                 ai_original_text: String::new(),
                                 track: Some(selected.playable_track()),
                                 friend_username: request.friend_username.clone(),
@@ -1342,7 +1297,6 @@ impl SongRequestExecution<'_> {
             return Ok(Some(ResolvedSongRequest {
                 keyword: selected.text.clone(),
                 source: source.to_string(),
-                prefer_accompaniment: request.prefer_accompaniment,
                 ai_original_text: String::new(),
                 track: Some(selected.playable_track()),
                 friend_username: request.friend_username.clone(),
@@ -1362,21 +1316,17 @@ impl SongRequestExecution<'_> {
         if !self.require_source(source)? {
             return Ok(None);
         }
-        let picked =
-            match self
-                .port
-                .search_and_pick(&song.keyword, source, song.prefer_accompaniment)
-            {
-                Ok(picked) => picked,
-                Err(error) => {
-                    self.report_player_search_failure(
-                        &self.source_display_name(song),
-                        "换源后的点歌候选搜索失败",
-                        &error,
-                    )?;
-                    return Ok(None);
-                }
-            };
+        let picked = match self.port.search_and_pick(&song.keyword, source) {
+            Ok(picked) => picked,
+            Err(error) => {
+                self.report_player_search_failure(
+                    &self.source_display_name(song),
+                    "换源后的点歌候选搜索失败",
+                    &error,
+                )?;
+                return Ok(None);
+            }
+        };
         let had_pick = picked.is_some();
         let picked = self.allowed_pick(picked)?;
         if had_pick && picked.is_none() {
@@ -1519,7 +1469,6 @@ impl SongRequestExecution<'_> {
         self.port.queue_contains(QueueItem {
             keyword: request.keyword.clone(),
             source: request.source.clone(),
-            prefer_accompaniment: request.prefer_accompaniment,
             track: request.track.clone(),
             ..QueueItem::default()
         })
@@ -1562,7 +1511,6 @@ impl SongRequestExecution<'_> {
             id: 0,
             keyword: request.keyword.clone(),
             source: request.source.clone(),
-            prefer_accompaniment: request.prefer_accompaniment,
             ai_original_text: request.ai_original_text.clone(),
             track: request.track.clone(),
             friend_username: request.friend_username.clone(),
@@ -1842,7 +1790,7 @@ impl SongRequestExecution<'_> {
     }
 
     /// 普通点歌拿到在线候选后的本地推荐：用匹配度（字面覆盖程度）比较两边，
-    /// 本地最高匹配度严格高于在线最高匹配度时才展示本地搜索结果。
+    /// 本地最高匹配度严格高于当前显示的候选时才展示本地搜索结果。
     /// 匹配度由曲库检索的同一套规则给出，与 AI 语义打分无关。
     fn plain_local_offer_after_online_pick(
         &mut self,
@@ -1852,11 +1800,7 @@ impl SongRequestExecution<'_> {
         if !self.port.local_recommend() {
             return None;
         }
-        let online_score = picked
-            .candidate_snapshot
-            .iter()
-            .map(|candidate| candidate_match_score(keyword, candidate))
-            .fold(0.0_f64, f64::max);
+        let online_score = candidate_match_score(keyword, &picked.candidate);
         let local = match self
             .port
             .search_library_candidates(keyword, self.source_allowed("bilibili"))
@@ -1911,7 +1855,6 @@ impl SongRequestExecution<'_> {
     fn local_library_offer(
         &mut self,
         keyword: &str,
-        prefer_accompaniment: bool,
         candidates: &SongSearchCandidates,
         online_score: f64,
     ) -> Option<Vec<SearchCandidate>> {
@@ -1932,10 +1875,7 @@ impl SongRequestExecution<'_> {
             .iter()
             .filter(|item| is_playable_candidate(item))
             .count();
-        match self
-            .ai
-            .pick_song_candidate(keyword, prefer_accompaniment, &local)
-        {
+        match self.ai.pick_song_candidate(keyword, &local) {
             Ok(local_pick) if local_pick.score > online_score => {
                 log::debug!(
                     "已生成本地曲库推荐：本地匹配度 {:.2} 高于在线匹配度 {online_score:.2}",
@@ -2435,7 +2375,7 @@ mod tests {
     struct RewritingAiGateway {
         query: String,
         fail: bool,
-        calls: Mutex<Vec<(String, bool)>>,
+        calls: Mutex<Vec<String>>,
         picks: RecordingAiGateway,
     }
     impl SongRequestAiGateway for RewritingAiGateway {
@@ -2445,10 +2385,9 @@ mod tests {
         fn rewrite_song_search(
             &self,
             request: &str,
-            prefer: bool,
             _candidates: &[SearchCandidate],
         ) -> Result<Option<String>> {
-            self.calls.lock().unwrap().push((request.into(), prefer));
+            self.calls.lock().unwrap().push(request.into());
             if self.fail {
                 return Err(anyhow!("mock semantic failure"));
             }
@@ -2457,10 +2396,9 @@ mod tests {
         fn pick_song_candidate(
             &self,
             request: &str,
-            prefer: bool,
             candidates: &[SearchCandidate],
         ) -> Result<AiCandidatePickResult> {
-            self.picks.pick_song_candidate(request, prefer, candidates)
+            self.picks.pick_song_candidate(request, candidates)
         }
     }
     fn rewriting_ai(query: &str, fail: bool) -> Arc<RewritingAiGateway> {
@@ -2494,7 +2432,6 @@ mod tests {
         fn pick_song_candidate(
             &self,
             _request: &str,
-            _prefer_accompaniment: bool,
             candidates: &[SearchCandidate],
         ) -> Result<AiCandidatePickResult> {
             self.candidates
@@ -2533,7 +2470,6 @@ mod tests {
         fn pick_song_candidate(
             &self,
             _request: &str,
-            _prefer_accompaniment: bool,
             candidates: &[SearchCandidate],
         ) -> Result<AiCandidatePickResult> {
             self.calls.lock().unwrap().push(candidates.to_vec());
@@ -2561,7 +2497,6 @@ mod tests {
         fn pick_song_candidate(
             &self,
             _request: &str,
-            _prefer_accompaniment: bool,
             _candidates: &[SearchCandidate],
         ) -> Result<AiCandidatePickResult> {
             Ok(AiCandidatePickResult {
@@ -2580,7 +2515,6 @@ mod tests {
         fn pick_song_candidate(
             &self,
             _request: &str,
-            _prefer_accompaniment: bool,
             _candidates: &[SearchCandidate],
         ) -> Result<AiCandidatePickResult> {
             unreachable!("AI is disabled")
@@ -2661,7 +2595,6 @@ mod tests {
             keyword: "晴天".to_string(),
             source: SongSource::QqMusic,
             prefix: "点歌".to_string(),
-            prefer_accompaniment: false,
             ai_assisted: false,
             friend_username: String::new(),
         }
@@ -2887,7 +2820,6 @@ mod tests {
             &self,
             _keyword: &str,
             source: &str,
-            _prefer_accompaniment: bool,
         ) -> std::result::Result<Option<PickedCandidate>, SongSearchFailure> {
             self.search_sources.borrow_mut().push(source.to_string());
             Ok(self.searches.borrow_mut().pop_front().flatten())
@@ -3207,13 +3139,9 @@ mod tests {
             test_candidate("same title", "miliastra://track/netease/second"),
         ];
 
-        let (selected, pick) = select_ai_candidate(
-            &IndexedAiGateway { index: 2 },
-            "same title",
-            false,
-            &candidates,
-        )
-        .expect("indexed selection");
+        let (selected, pick) =
+            select_ai_candidate(&IndexedAiGateway { index: 2 }, "same title", &candidates)
+                .expect("indexed selection");
 
         assert_eq!(pick.index, 2);
         assert_eq!(selected.track_ref.key, candidates[1].track_ref.key);
@@ -3229,7 +3157,6 @@ mod tests {
         let error = select_ai_candidate(
             &IndexedAiGateway { index: 0 },
             "only candidate",
-            false,
             &candidates,
         )
         .expect_err("zero is not a one-based candidate index");
@@ -3544,7 +3471,6 @@ mod tests {
         port.play_final_request = Some(PlaybackRequest {
             keyword: "晴天 - 周杰伦".to_string(),
             source: "netease".to_string(),
-            prefer_accompaniment: false,
             track: Some(test_track("miliastra://track/netease/2", "晴天 - 周杰伦")),
             requester: "Alice".to_string(),
             navigation: crate::features::playback::PlaybackNavigation::Normal,
@@ -3706,10 +3632,7 @@ mod tests {
             ..command()
         };
         app.execute(&context(), &song, &mut port).unwrap();
-        assert_eq!(
-            ai.calls.lock().unwrap().as_slice(),
-            [(song.keyword.clone(), false)]
-        );
+        assert_eq!(ai.calls.lock().unwrap().as_slice(), [song.keyword.clone()]);
         assert_eq!(
             port.library_searches.borrow().as_slice(),
             [(song.keyword.clone(), false), ("晴天 周杰伦".into(), false)]
@@ -3832,22 +3755,23 @@ mod tests {
     }
 
     #[test]
-    fn semantic_retry_preserves_accompaniment_and_does_not_run_for_ordinary_requests() {
-        let ai = rewriting_ai("晴天 周杰伦", false);
+    fn semantic_retry_uses_validated_rewrite_verbatim_and_only_runs_for_ai_requests() {
+        let ai = rewriting_ai("示例规范曲 示例歌手", false);
         let app = retry_application(ai.clone());
         let mut port = FakePort::idle([None, None]);
         app.execute(
             &context(),
             &SongCommand {
-                keyword: "周董晴天".into(),
+                keyword: "伴奏示例曲".into(),
                 ai_assisted: true,
-                prefer_accompaniment: true,
                 ..command()
             },
             &mut port,
         )
         .unwrap();
-        assert_eq!(port.library_searches.borrow()[1].0, "晴天 周杰伦 伴奏");
+        assert_eq!(ai.calls.lock().unwrap().as_slice(), ["伴奏示例曲"]);
+        assert_eq!(port.library_searches.borrow()[0].0, "伴奏示例曲");
+        assert_eq!(port.library_searches.borrow()[1].0, "示例规范曲 示例歌手");
         let ordinary_ai = rewriting_ai("别的查询", false);
         let found = local_candidate("found");
         let mut ordinary = FakePort::idle([Some(PickedCandidate::with_snapshot(
@@ -4215,13 +4139,14 @@ mod tests {
             ..command()
         };
         let online = test_candidate("降生 - 喵酱油", "miliastra://track/qqmusic/online");
+        let exact = test_candidate("降生 纯享版 - 示例歌手", "miliastra://track/qqmusic/exact");
         let local = test_candidate(
             "【小花仙第二季】插曲《降生》纯享版 - 创元-yin",
             "miliastra://track/bilibili/BV1qqpGe1Egj",
         );
         let mut port = FakePort::idle([Some(PickedCandidate::with_snapshot(
             online.clone(),
-            vec![online.clone()],
+            vec![online.clone(), exact.clone()],
             "",
         ))]);
         port.denied_sources.borrow_mut().clear();
@@ -4258,7 +4183,6 @@ mod tests {
         );
 
         // 在线匹配度更高（关键词与歌名歌手完全一致）时不展示本地结果，@本地 保持禁用。
-        let exact = test_candidate("降生 纯享版 - 创元-yin", "miliastra://track/qqmusic/exact");
         let mut online_better = FakePort::idle([Some(PickedCandidate::with_snapshot(
             exact.clone(),
             vec![exact.clone()],
@@ -5030,7 +4954,7 @@ mod tests {
     }
 
     #[test]
-    fn ai_low_score_skips_local_library_when_local_score_is_not_higher() {
+    fn ai_low_score_cannot_auto_confirm_when_local_score_is_not_higher() {
         let ai = ScoredAiGateway::new(vec![(2, 0.4), (1, 0.35)]);
         let application = SongRequestApplication::with_gateways(
             ai.clone(),
@@ -5047,6 +4971,7 @@ mod tests {
         port.library_candidates
             .borrow_mut()
             .push(local_candidate("local"));
+        port.decisions = VecDeque::from([SongRequestDecision::Timeout]);
         application
             .execute(
                 &context(),
@@ -5065,18 +4990,8 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("本地曲库推荐"))
         );
-        // 没有本地推荐时保持原有超时确认语义。
-        assert!(port.decision_options.borrow()[0].2);
-        assert_eq!(
-            port.played.borrow()[0]
-                .track
-                .as_ref()
-                .unwrap()
-                .track_ref
-                .key
-                .id,
-            "online"
-        );
+        assert!(!port.decision_options.borrow()[0].2);
+        assert!(port.played.borrow().is_empty());
     }
 
     #[test]

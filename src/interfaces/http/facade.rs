@@ -352,19 +352,12 @@ impl HttpCommandPort for ApplicationHttpCommandFacade {
         &self,
         keyword: String,
         source: String,
-        prefer_accompaniment: bool,
         ai_assisted: bool,
     ) -> Result<String, HttpCommandError> {
-        let contains_accompaniment = keyword.contains("伴奏");
-        let keyword = keyword
-            .replace("伴奏", " ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if keyword.trim().is_empty() {
+        let keyword = keyword.trim().to_owned();
+        if keyword.is_empty() {
             return Err(HttpCommandError::bad_request("缺少keyword参数"));
         }
-        let prefer_accompaniment = prefer_accompaniment || contains_accompaniment;
         let (prefix, song_source) = if ai_assisted {
             ("AI点歌", SongSource::All)
         } else {
@@ -380,19 +373,13 @@ impl HttpCommandPort for ApplicationHttpCommandFacade {
                 }
             }
         };
-        let raw = if prefer_accompaniment {
-            format!("{prefix} {keyword} 伴奏")
-        } else {
-            format!("{prefix} {keyword}")
-        };
         self.enqueue_remote_command(ConsoleCommandIntent::new(
-            raw,
+            format!("{prefix} {keyword}"),
             prefix,
             ModuleCommand::SongRequest(SongCommand {
                 keyword,
                 source: song_source,
                 prefix: prefix.to_string(),
-                prefer_accompaniment,
                 ai_assisted,
                 friend_username: String::new(),
             }),
@@ -415,7 +402,6 @@ impl HttpCommandPort for ApplicationHttpCommandFacade {
             id: 0,
             keyword: track.metadata.title.clone(),
             source: track.track_ref.key.provider.to_string(),
-            prefer_accompaniment: false,
             ai_original_text: String::new(),
             track: Some(track.clone()),
             friend_username: String::new(),
@@ -1062,7 +1048,6 @@ impl ApplicationHttpDebugFacade {
                     .remote_song(
                         request.keyword.clone(),
                         source,
-                        request.prefer_accompaniment,
                         // ai_assisted=false：沙盒提交的是调用方明确给出的请求，
                         // 不冒充 AI 辅助点歌，免得污染点歌人归属与统计口径。
                         false,

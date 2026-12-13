@@ -987,6 +987,30 @@ fn legacy_bot_history_answer_prompt_is_migrated_on_open() {
 }
 
 #[test]
+fn legacy_builtin_candidate_pick_prompt_is_migrated_once_on_open() {
+    use crate::features::song_request::SongAiConfig;
+
+    let (root, database_path) = temp_database("candidate-pick-prompt-migrate");
+    let bootstrap = test_bootstrap(&database_path);
+    let mut store = ConfigStore::open(&database_path, &root, bootstrap.clone()).unwrap();
+    let mut sections = full_sections(&store);
+    sections["song_ai"]["candidate_pick_prompt"] =
+        json!(SongAiConfig::LEGACY_CANDIDATE_PICK_PROMPT);
+    store.save(1, sections).unwrap();
+    drop(store);
+
+    for _ in 0..2 {
+        let store = ConfigStore::open(&database_path, &root, bootstrap.clone()).unwrap();
+        assert_eq!(
+            store.load_full().unwrap().song_ai.candidate_pick_prompt,
+            SongAiConfig::default().candidate_pick_prompt,
+        );
+        assert_eq!(store.current_revision().unwrap(), 3);
+    }
+    cleanup(&root);
+}
+
+#[test]
 fn revision_conflict_is_rejected() {
     let (root, database_path) = temp_database("revision-conflict");
     let bootstrap = test_bootstrap(&database_path);

@@ -202,3 +202,74 @@ test('R2：cookie 写成功后不再残留 localStorage 副本（常规路径不
   assert.equal(browser.hasLegacy(), false, '写入成功后不应把旧副本留着当第二份明文')
   assert.equal(api.tokenPersistence, 'cookie')
 })
+
+test('401 分类：上游音源/TTS 401 不应被误判为面板访问令牌失效', async (t) => {
+  installBrowser()
+  const api = await loadApi()
+  api.writeToken('panel-token-ok')
+
+  // 1. 音源凭据过期（relogin_required / provider_auth_required）
+  for (const body of [
+    '错误: relogin_required: QQ Music GetLoginUserInfo rejected credentials',
+    '错误: provider_auth_required: credential expired',
+  ]) {
+    t.mock.method(globalThis, 'fetch', async () => new Response(body, { status: 401 }))
+    await assert.rejects(
+      () => api.getJson('/player/account/status?provider=qqmusic'),
+      (err) => !(err instanceof api.AuthError) && err instanceof Error && err.message.includes(body),
+    )
+    assert.equal(api.readToken(), 'panel-token-ok')
+  }
+
+  // 2. TTS 上游 API Key 401
+  t.mock.method(globalThis, 'fetch', async () => new Response('错误: invalid api key', { status: 401 }))
+  await assert.rejects(
+    () => api.requestJson('/ai/tts/catalog', {}),
+    (err) => !(err instanceof api.AuthError) && err instanceof Error,
+  )
+  assert.equal(api.readToken(), 'panel-token-ok')
+
+  // 3. 真正的面板访问令牌 401（带 X-Miliastra-Auth-Error: access_token 或标准文案）
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () =>
+      new Response('错误: 需要有效的 Web 访问令牌', {
+        status: 401,
+        headers: { 'X-Miliastra-Auth-Error': 'access_token' },
+      }),
+  )
+  const expectedRevision = api.currentTokenRevision()
+  await assert.rejects(
+    () => api.getJson('/status'),
+    (err) => err instanceof api.AuthError && err.tokenRevision === expectedRevision,
+  )
+})
+
+test('401 代次：保存新令牌后，旧请求晚到返回的 401 携带过期 tokenRevision', async (t) => {
+  installBrowser()
+  const api = await loadApi()
+  let resolveFetch
+  t.mock.method(
+    globalThis,
+    'fetch',
+    () => new Promise((resolve) => { resolveFetch = resolve }),
+  )
+
+  const pending = api.getJson('/status')
+  const staleRevision = api.currentTokenRevision()
+  api.writeToken('fresh-panel-token')
+  const freshRevision = api.currentTokenRevision()
+  assert.notEqual(staleRevision, freshRevision)
+
+  resolveFetch(
+    new Response('错误: 需要有效的 Web 访问令牌', {
+      status: 401,
+      headers: { 'X-Miliastra-Auth-Error': 'access_token' },
+    }),
+  )
+  await assert.rejects(
+    () => pending,
+    (err) => err instanceof api.AuthError && err.tokenRevision === staleRevision && err.tokenRevision !== api.currentTokenRevision(),
+  )
+})

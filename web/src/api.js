@@ -21,10 +21,22 @@ const TOKEN_MAX_AGE = 31536000
 /** 与文档一致：令牌 cookie 使用 SameSite=Strict（旧实现误写成 Lax）。 */
 const TOKEN_SAME_SITE = 'Strict'
 
-export class AuthError extends Error {}
+export class AuthError extends Error {
+  constructor(message, meta = {}) {
+    super(message)
+    this.name = 'AuthError'
+    this.tokenRevision = meta.tokenRevision ?? null
+  }
+}
 
 /** 内存态兜底：cookie 被禁用时，本次页面会话内仍能继续使用已填写的令牌。 */
 let memoryToken = ''
+/** 令牌变更代次：用于丢弃旧请求晚到返回的 401，避免误清用户刚保存的新令牌。 */
+let tokenRevision = 0
+
+export function currentTokenRevision() {
+  return tokenRevision
+}
 
 /**
  * 令牌的实际持久化位置，由 writeToken 回读校验后更新：
@@ -118,6 +130,7 @@ export function readToken() {
 export function writeToken(token) {
   const value = String(token || '').trim()
   memoryToken = value
+  tokenRevision += 1
   // 删除 cookie 也走同一条回读校验：`max-age=0` 在禁用 cookie 的浏览器里同样静默失败。
   document.cookie = value
     ? `${TOKEN_COOKIE}=${encodeURIComponent(value)}; path=/; max-age=${TOKEN_MAX_AGE}; SameSite=${TOKEN_SAME_SITE}`
@@ -175,6 +188,7 @@ function notifyToast(text) {
 
 export function clearToken() {
   memoryToken = ''
+  tokenRevision += 1
   document.cookie = `${TOKEN_COOKIE}=; path=/; max-age=0; SameSite=${TOKEN_SAME_SITE}`
   tokenPersistence = allCookieTokens().length ? 'cookie' : 'memory'
   purgeLegacyToken()
@@ -201,15 +215,38 @@ async function send(path, method = 'GET', options = {}) {
   return sendWith(fetch, path, method, options)
 }
 
+/**
+ * 区分「面板访问令牌无效（401）」与「上游音源/TTS 鉴权失败（也返回 401）」：
+ * 只有前者才应该触发 handleAuth 清空面板访问令牌；后者必须按普通业务错误提示，
+ * 否则用户一打开登录管理页（QQ 音乐等音源需要重新登录时）或 AI 页，刚填好的面板
+ * 访问令牌会被立刻清空。
+ */
+function isPanelTokenAuthError(response, message, path) {
+  const header = response?.headers?.get?.('x-miliastra-auth-error')
+  if (header) return header === 'access_token'
+  const text = String(message || '')
+  if (text.includes('需要有效的 Web 访问令牌')) return true
+  if (/^(?:错误[:：]\s*)?(?:provider_auth_required|relogin_required)\b/i.test(text)) return false
+  if (/^\/ai\/tts\//.test(String(path || ''))) return false
+  return true
+}
+
 /** 真正的发送逻辑；`doFetch` 只是把 `fetch` 参数化，便于假数据替换而不复制粘贴。 */
 async function sendWith(doFetch, path, method, options) {
+  const sentRevision = tokenRevision
   const response = await doFetch(path, {
     method,
     headers: headers(options.headers),
     body: options.body,
     signal: options.signal,
   })
-  if (response.status === 401) throw new AuthError('访问令牌无效或已过期')
+  if (response.status === 401) {
+    const message = await errorMessage(response)
+    if (isPanelTokenAuthError(response, message, path)) {
+      throw new AuthError('访问令牌无效或已过期', { tokenRevision: sentRevision })
+    }
+    throw new Error(message)
+  }
   if (!response.ok) throw new Error(await errorMessage(response))
   return response
 }

@@ -2846,6 +2846,13 @@ fn search_route_requires_the_configured_token_over_real_http() {
 
     assert_eq!(response.status_line, "HTTP/1.1 401 Unauthorized");
     assert_eq!(
+        response
+            .headers
+            .get("x-miliastra-auth-error")
+            .map(String::as_str),
+        Some("access_token")
+    );
+    assert_eq!(
         response.headers.get("content-type").map(String::as_str),
         Some("text/plain; charset=utf-8")
     );

@@ -1411,10 +1411,10 @@ fn handle_request(
     if requires_access_token(&state.config.http, &request.path)
         && !has_valid_access_token(&request, &state.config.http.access_token)
     {
-        return Err(AppError {
-            status: 401,
-            message: "需要有效的 Web 访问令牌".to_string(),
-        });
+        let mut h = cors_headers(&request, &state.config.http.host, state.config.http.port);
+        h.push(("X-Miliastra-Auth-Error".into(), "access_token".into()));
+        let body = "错误: 需要有效的 Web 访问令牌".into();
+        return Ok(plain_response(StatusCode::UNAUTHORIZED, body, h));
     }
 
     enforce_method(&request, state)?;

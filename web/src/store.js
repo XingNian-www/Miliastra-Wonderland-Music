@@ -1,5 +1,15 @@
 import { reactive } from 'vue'
-import { AuthError, clearToken, getJson, migrateLegacyToken, readToken, request, requestJson, writeToken } from './api.js'
+import {
+  AuthError,
+  clearToken,
+  currentTokenRevision,
+  getJson,
+  migrateLegacyToken,
+  readToken,
+  request,
+  requestJson,
+  writeToken,
+} from './api.js'
 import { friendlyError } from './util/format.js'
 
 export const state = reactive({
@@ -89,10 +99,16 @@ export function setToken(token) {
   state.token = readToken()
   state.needsToken = false
   state.autoRefresh = true
+  // 丢弃改令牌前仍在途的状态拉取，避免保存后 loadStatus(true) 复用到旧请求。
+  statusInflight = null
 }
 
 export function handleAuth(error) {
   if (error instanceof AuthError) {
+    // 旧令牌（或空令牌）发出的请求晚到返回 401 时，不再清空用户刚刚保存的新令牌。
+    if (error.tokenRevision != null && error.tokenRevision !== currentTokenRevision()) {
+      return true
+    }
     clearToken()
     state.token = ''
     state.needsToken = true

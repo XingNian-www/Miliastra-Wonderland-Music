@@ -436,7 +436,8 @@ onMounted(() => load())
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 0 24px 32px;
+  padding-bottom: 32px;
+  overflow-wrap: anywhere;
 }
 .visual-toolbar {
   display: flex;
@@ -550,6 +551,10 @@ onMounted(() => load())
   font-weight: 600;
 }
 @media (max-width: 1100px) {
+  .visual-side {
+    position: static;
+    max-height: none;
+  }
   .visual-layout {
     grid-template-columns: minmax(0, 1fr);
   }

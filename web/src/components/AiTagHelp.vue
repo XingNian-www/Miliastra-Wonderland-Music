@@ -118,6 +118,14 @@ function braces(name) {
 .ai-tag-row p { margin: 4px 0 0; color: var(--text-2); font-size: 11.5px; line-height: 1.55; }
 .ai-tag-row code { font-family: var(--font-mono); }
 @media (max-width: 720px) {
-  .ai-tag-row { grid-template-columns: 1fr; gap: 6px; }
+  .panel .panel-head { flex-wrap: wrap; height: auto; padding-block: 10px; }
+  .panel .panel-head small { white-space: normal; }
+  .ai-tag-help { overflow-wrap: anywhere; }
+  .ai-tag-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .ai-tag-table tbody, .ai-tag-table tr, .ai-tag-table td { display: block; }
+  .ai-tag-table thead { display: none; }
+  .ai-tag-table td { padding: 2px 0; border: 0; }
+  .ai-tag-table tr { padding-block: 8px; border-bottom: 1px solid var(--sep-2); }
+  .ai-tag-table td:last-child::before { content: '示例：'; color: var(--text-3); }
 }
 </style>

@@ -135,3 +135,88 @@ test('seeking sends duration-scaled seconds, not the slider ticks', async (t) =>
   })
   assert.deepEqual(calls, [['POST', '/playback/seek?position=100.0']])
 })
+
+test('playback history and leaderboard render structured items, fallbacks, and empty states', async (t) => {
+  if (missingDeps) return t.skip('需要 node_modules（vue/vite）')
+  const renderPageWith = async (setupData) => {
+    let vm
+    const html = await renderToString(createSSRApp({
+      ...page,
+      async setup(props, ctx) {
+        vm = page.setup(props, ctx)
+        await setupData(vm)
+        return vm
+      },
+    }))
+    return { html, vm }
+  }
+
+  // 1. 空状态
+  const empty = await renderPageWith(() => {})
+  assert.match(empty.html, /playback-history-panel[\s\S]*暂无播放历史/)
+  assert.match(empty.html, /playback-leaderboard-panel[\s\S]*该时间范围内暂无成功点歌记录/)
+
+  // 2. 真实结构：长英文标题、空白字段回退、缓存/失败状态、长用户名点歌榜
+  t.mock.method(globalThis, 'fetch', async (path) => {
+    if (path === '/playback/insights') {
+      return Response.json({
+        cache: null,
+        history: [
+          {
+            keyword: 'placeholder-long-key',
+            source: 'qqmusic',
+            title: 'SuperLongUnbrokenEnglishTitleWithoutSpaces_2026Remix',
+            artist: 'DemoArtist',
+            requester: 'PlaceholderLongUserNameWithoutSpaces_001',
+            startedAtMs: 1795000000000,
+            cached: true,
+            playCount: 4,
+            requestedPlayCount: 3,
+            poolPlayCount: 1,
+            cacheHitCount: 3,
+            failureCount: 0,
+          },
+          {
+            keyword: '  占位回退关键词  ',
+            source: 'netease',
+            title: '   ',
+            artist: '',
+            requester: '',
+            startedAtMs: 0,
+            cached: false,
+            playCount: 1,
+            requestedPlayCount: 0,
+            poolPlayCount: 1,
+            cacheHitCount: 0,
+            failureCount: 2,
+          },
+        ],
+      })
+    }
+    if (path.startsWith('/playback/leaderboard')) {
+      return Response.json({
+        entries: [
+          { requester: 'VeryLongUnbrokenLeaderboardRequesterName_Placeholder', count: 12, lastRequestedAtMs: 1795000000000 },
+          { requester: '', count: 3, lastRequestedAtMs: 0 },
+        ],
+      })
+    }
+    return Response.json({})
+  })
+
+  const filled = await renderPageWith(async (vm) => {
+    await vm.loadInsights()
+    await vm.loadLeaderboard()
+  })
+
+  assert.match(filled.html, /SuperLongUnbrokenEnglishTitleWithoutSpaces_2026Remix - DemoArtist/)
+  assert.match(filled.html, /占位回退关键词/)
+  assert.match(filled.html, /class="[^"]*\bis-ok\b[^"]*\bplayback-mac-tag\b[^"]*"[^>]*>已缓存</)
+  assert.match(filled.html, /playback-mac-stat[^>]*>播放 4</)
+  assert.match(filled.html, /playback-mac-stat[^>]*>点歌 3 \/ 池 1</)
+  assert.match(filled.html, /playback-mac-stat[^>]*>命中 3</)
+  assert.match(filled.html, /class="[^"]*\bis-err\b[^"]*\bplayback-mac-stat\b[^"]*"[^>]*>失败 2</)
+  assert.match(filled.html, /playback-mac-requester[^>]*>点歌人 PlaceholderLongUserNameWithoutSpaces_001</)
+  assert.match(filled.html, /playback-mac-log-head--rank[\s\S]*#1[\s\S]*VeryLongUnbrokenLeaderboardRequesterName_Placeholder[\s\S]*12 次/)
+  assert.match(filled.html, /playback-mac-log-head--rank[\s\S]*#2[\s\S]*匿名[\s\S]*3 次/)
+})

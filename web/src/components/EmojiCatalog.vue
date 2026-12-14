@@ -437,3 +437,8 @@ onMounted(() => {
   loadAiCatalog()
 })
 </script>
+
+<style scoped>
+.emoji-pack-actions { flex-wrap: wrap; }
+.emoji-pack-actions .btn.small { height: auto; min-height: 24px; white-space: normal; }
+</style>

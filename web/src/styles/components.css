@@ -3188,7 +3188,7 @@ input[type="range"] {
   width: 100%;
 }
 
-.ai-config-body .config-field-control input, .ai-config-body .config-field-control select {
+.ai-config-body .config-field-control input:not([type="checkbox"]), .ai-config-body .config-field-control select {
   width: 100%;
   max-width: 100%;
 }

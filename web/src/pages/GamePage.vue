@@ -496,6 +496,8 @@ onBeforeUnmount(() => {
 .game-page :deep(.panel-body) { display: block; }
 .game-page .wide { grid-column: 1 / -1; }
 .game-page .switch-line { font-size: 13px; color: var(--text-2); white-space: nowrap; }
+.game-page .row { flex-wrap: wrap; }
+.game-page .row .config-input { flex: 1 1 120px; }
 .screenshot-modal { position: fixed; inset: 0; z-index: 120; background: rgba(0, 0, 0, 0.72); display: flex; align-items: center; justify-content: center; }
 .screenshot-modal-body { max-width: 92vw; max-height: 92vh; background: var(--bg-1); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
 .screenshot-modal-actions { display: flex; gap: 8px; justify-content: flex-end; }

@@ -352,7 +352,7 @@ function commitRaw(path, target) {
 }
 .visual-editor-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
   gap: 8px 12px;
 }
 .visual-field {
@@ -368,8 +368,9 @@ function commitRaw(path, target) {
   font-size: 12px;
   opacity: 0.8;
 }
-.visual-field input,
+.visual-field input:not([type="checkbox"]),
 .visual-field textarea {
+  min-width: 0;
   width: 100%;
 }
 .visual-field textarea {

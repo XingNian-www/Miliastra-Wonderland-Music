@@ -171,16 +171,19 @@
       </div>
       <div class="panel-body">
         <div class="history playback-mac-log">
-          <div v-for="(item, index) in history" :key="index" class="history-item">
-            <div class="playback-mac-log-head">
+          <div v-for="(item, index) in history" :key="historyKey(item, index)" class="history-item">
+            <div class="playback-mac-log-head playback-mac-log-head--history">
+              <b class="playback-mac-log-title">{{ historyTitle(item) }}</b>
               <span class="history-time">{{ formatDate(item.startedAtMs) }}</span>
-              <b>{{ historyTitle(item) }}</b>
             </div>
-            <div class="history-result">
-              {{ sourceLabel(item.source) }} · {{ item.cached ? '已缓存' : '未缓存' }}
-              · 播放 {{ item.playCount ?? 0 }}（点歌 {{ item.requestedPlayCount ?? 0 }} / 池 {{ item.poolPlayCount ?? 0 }}）
-              · 命中 {{ item.cacheHitCount ?? 0 }} · 失败 {{ item.failureCount ?? 0 }}
-              <template v-if="item.requester"> · {{ item.requester }}</template>
+            <div class="history-result playback-mac-meta">
+              <span class="playback-mac-tag">{{ sourceLabel(item.source) }}</span>
+              <span class="playback-mac-tag" :class="{ 'is-ok': item.cached }">{{ item.cached ? '已缓存' : '未缓存' }}</span>
+              <span class="playback-mac-stat">播放 {{ item.playCount ?? 0 }}</span>
+              <span class="playback-mac-stat">点歌 {{ item.requestedPlayCount ?? 0 }} / 池 {{ item.poolPlayCount ?? 0 }}</span>
+              <span class="playback-mac-stat">命中 {{ item.cacheHitCount ?? 0 }}</span>
+              <span class="playback-mac-stat" :class="{ 'is-err': Number(item.failureCount || 0) > 0 }">失败 {{ item.failureCount ?? 0 }}</span>
+              <span v-if="item.requester" class="playback-mac-stat playback-mac-requester">点歌人 {{ item.requester }}</span>
             </div>
           </div>
           <div v-if="!history.length" class="empty-hint">暂无播放历史</div>
@@ -204,10 +207,10 @@
           <button class="btn ghost" :disabled="busy" @click="loadLeaderboard">刷新</button>
         </div>
         <div class="history playback-mac-log">
-          <div v-for="(item, index) in leaderboard" :key="index" class="history-item">
-            <div class="playback-mac-log-head">
-              <span class="history-time">#{{ index + 1 }}</span>
-              <b>{{ item.requester || '匿名' }}</b>
+          <div v-for="(item, index) in leaderboard" :key="`${item.requester || 'anon'}-${index}`" class="history-item">
+            <div class="playback-mac-log-head playback-mac-log-head--rank">
+              <span class="history-time playback-mac-rank">#{{ index + 1 }}</span>
+              <b class="playback-mac-log-title">{{ item.requester || '匿名' }}</b>
               <span class="playback-mac-count">{{ item.count ?? 0 }} 次</span>
             </div>
             <div class="history-result">最近播放确认 {{ formatDate(item.lastRequestedAtMs) }}</div>
@@ -396,7 +399,13 @@ function cacheTitle(track) {
     || '未知缓存歌曲'
 }
 function historyTitle(item) {
-  return [item.title, item.artist].filter(Boolean).join(' - ') || item.keyword || '未知歌曲'
+  const parts = [item?.title, item?.artist].map((value) => String(value || '').trim()).filter(Boolean)
+  return parts.join(' - ') || String(item?.keyword || '').trim() || '未知歌曲'
+}
+function historyKey(item, index) {
+  const key = item?.track?.trackRef?.key || {}
+  const id = key.provider && key.id ? `${key.provider}/${key.id}` : (item?.title || item?.keyword || 'item')
+  return `${item?.startedAtMs || 0}-${id}-${index}`
 }
 function candidateIdentity(item) {
   const key = item.trackRef?.key || {}
@@ -899,24 +908,33 @@ onBeforeUnmount(() => {
   }
 }
 
-/* ---------- 历史 / 点歌榜：深色日志块 ---------- */
+/* ---------- 历史 / 点歌榜：grouped 日志列表 ---------- */
 
 .playback-mac-log {
+  display: flex;
+  flex-direction: column;
   gap: 0;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
   padding: 2px;
   border: 1px solid var(--sep-2);
   border-radius: var(--radius-m);
-  background: var(--bg-0);
+  background: var(--bg-input);
   max-height: 360px;
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .playback-mac-log .history-item {
+  min-width: 0;
+  max-width: 100%;
   border: 0;
   border-left: 0;
   border-radius: 0;
   background: transparent;
-  padding: 6px var(--sp-3);
+  padding: 8px var(--sp-3);
   transition: background 0.12s ease;
 }
 
@@ -931,36 +949,128 @@ onBeforeUnmount(() => {
 .playback-mac-log-head {
   display: flex;
   align-items: baseline;
-  gap: var(--sp-2);
+  justify-content: space-between;
+  gap: 4px var(--sp-2);
+  min-width: 0;
+  max-width: 100%;
   flex-wrap: wrap;
 }
 
+.playback-mac-log-head--rank {
+  flex-wrap: nowrap;
+}
+
 .playback-mac-log .history-time {
+  flex: 0 0 auto;
+  margin-right: 0;
+  white-space: nowrap;
   color: var(--text-3);
   font-family: var(--font-mono);
   font-size: var(--fs-tiny);
   font-variant-numeric: tabular-nums;
 }
 
+.playback-mac-log .playback-mac-rank {
+  min-width: 24px;
+}
+
+.playback-mac-log .playback-mac-log-title,
 .playback-mac-log .history-item b {
+  min-width: 0;
+  max-width: 100%;
   font-size: var(--fs-item);
+  line-height: var(--lh-item);
   font-weight: 600;
   color: var(--text-1);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.playback-mac-log-head--history .playback-mac-log-title {
+  flex: 1 1 200px;
+}
+
+.playback-mac-log-head--rank .playback-mac-log-title {
+  flex: 1 1 0;
 }
 
 .playback-mac-log .history-result {
-  margin-top: 2px;
+  margin-top: 4px;
+  min-width: 0;
+  max-width: 100%;
   color: var(--text-2);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: var(--fs-tiny);
-  line-height: 1.55;
+  line-height: var(--lh-tiny);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.playback-mac-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.playback-mac-tag {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: var(--radius-s);
+  background: var(--fill-1);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.playback-mac-tag.is-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.playback-mac-stat {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+
+.playback-mac-stat.is-err {
+  color: var(--danger);
+}
+
+.playback-mac-requester {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
 .playback-mac-count {
-  color: var(--text-3);
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: var(--text-2);
   font-size: var(--fs-tiny);
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 600px) {
+  .playback-progress .progress-row span:first-child { white-space: nowrap; }
+  .playback-player-panel .controls {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .playback-player-panel .controls > .btn {
+    flex: 1 0 auto;
+  }
+  .playback-mac-log .history-item {
+    padding: 8px var(--sp-2);
+  }
 }
 
 /* ---------- 空状态：居中、灰色、小字 ---------- */

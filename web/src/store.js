@@ -140,11 +140,19 @@ let lastStatusAt = 0
 let statusInflight = null
 
 export async function loadStatus(force = false) {
+  // 首次进入任务页时，页面和顶栏都要等待同一次状态请求。
+  if (statusInflight) return statusInflight
   const now = Date.now()
   if (!force && now - lastStatusAt < 2000) return
-  if (statusInflight) return statusInflight
-  statusInflight = (async () => {
-  lastStatusAt = Date.now()
+  lastStatusAt = now
+  const pending = fetchStatus().finally(() => {
+    if (statusInflight === pending) statusInflight = null
+  })
+  statusInflight = pending
+  return pending
+}
+
+async function fetchStatus() {
   try {
     state.health = (await request('/health')) || null
   } catch (error) {
@@ -169,8 +177,6 @@ export async function loadStatus(force = false) {
     }
   }
   state.lastRefresh = new Date().toLocaleTimeString()
-  })().finally(() => { statusInflight = null })
-  return statusInflight
 }
 
 export async function saveSections(sections, after) {

@@ -545,3 +545,16 @@ onBeforeUnmount(() => {
   clearPhoneCodeTimer()
 })
 </script>
+
+<style scoped>
+.login-fact strong {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 600px) {
+  .kugou-phone-login-head small { white-space: normal; overflow-wrap: anywhere; }
+  .login-card-head { flex-wrap: wrap; }
+  .login-card-head .controls { justify-content: flex-start; }
+  .login-session-grid, .login-facts { grid-template-columns: minmax(0, 1fr); }
+}
+</style>

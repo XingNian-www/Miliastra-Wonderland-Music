@@ -609,7 +609,21 @@ onBeforeUnmount(() => {
   background: var(--bg-input);
 }
 
+.panel-head:has(.tabs) {
+  height: auto;
+  flex-wrap: wrap;
+  padding-block: 8px;
+}
+@media (max-width: 480px) {
+  .tasks-mac-list .task-item { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .tasks-mac-list .task-item .queue-title { white-space: normal; overflow-wrap: anywhere; }
+  .tasks-mac-list .task-item .btn { grid-column: 3; }
+}
+.panel-head .tabs {
+  flex-wrap: wrap;
+}
 .tasks-mac-history .history-item {
+  overflow-wrap: anywhere;
   border: 0;
   border-left: 0;
   border-radius: 0;

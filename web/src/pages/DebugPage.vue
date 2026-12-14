@@ -225,6 +225,8 @@ function parseBody(text) {
 .debug-endpoint-label { font-size: 12px; }
 .debug-endpoint .config-field-hint { font-size: 10.5px; }
 .debug-runner { position: sticky; top: 76px; }
+.debug-runner .panel-head { height: auto; flex-wrap: wrap; padding-block: 8px; }
+.debug-runner .config-effect { white-space: normal; overflow-wrap: anywhere; }
 .debug-params { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin-bottom: 8px; }
 .debug-param { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--text-2); }
 .debug-body { width: 100%; min-height: 80px; font-family: var(--font-mono); }

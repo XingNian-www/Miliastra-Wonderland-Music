@@ -72,3 +72,10 @@ const canReset = computed(() => hasFieldDefault(props.field) && !isSecretField(p
 const highlightedLabel = computed(() => props.highlight(props.field.label))
 const defaultValueText = computed(() => defaultText(props.field))
 </script>
+
+<style scoped>
+.config-field-foot { overflow-wrap: anywhere; }
+.config-field-foot > span { max-width: 100%; white-space: normal; }
+.config-field-control :deep(.emoji-allow-add) { flex-wrap: wrap; }
+.config-field-control :deep(.emoji-allow-add input) { min-width: min(160px, 100%); }
+</style>

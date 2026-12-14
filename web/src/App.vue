@@ -59,7 +59,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import {
   NAV_GROUPS,
   ROUTES,
@@ -170,7 +170,13 @@ function onBeforeUnload(event) {
   event.returnValue = ''
 }
 
+function revealActiveRoute() {
+  document.querySelector('.nav-link.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
+watch(currentRoute, revealActiveRoute, { flush: 'post' })
+
 onMounted(() => {
+  revealActiveRoute()
   initTheme()
   applyRoute(routeFromHash())
   window.addEventListener('hashchange', onHashChange)

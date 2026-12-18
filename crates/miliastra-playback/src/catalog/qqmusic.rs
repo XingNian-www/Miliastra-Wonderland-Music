@@ -1161,6 +1161,19 @@ impl QqMusicAdapter {
                 other => other,
             });
         }
+        if let Some(vip_code) = value
+            .get("req_0")
+            .and_then(Value::as_object)
+            .and_then(qq_direct_code)
+            .filter(|code| *code != 0)
+        {
+            return Err(match classify_qq_refresh_code(vip_code) {
+                CatalogError::AuthRequired(_) => CatalogError::CredentialRejected(
+                    "QQ Music vip_login_base rejected credentials".to_owned(),
+                ),
+                other => other,
+            });
+        }
         if let Some(error) = qq_response_business_error(&value) {
             return Err(match error {
                 CatalogError::AuthRequired(_) => CatalogError::CredentialRejected(
@@ -1220,7 +1233,7 @@ impl QqMusicAdapter {
             }));
         }
         let value = self.vip_login_base(cookies).await?;
-        let Some(data) = qq_response_data(&value).filter(|value| value.is_object()) else {
+        let Some(data) = qq_vip_login_data(&value).filter(|value| value.is_object()) else {
             // 登录态失效或接口拒绝：视为查询失败，走失败缓存快速重试。
             return Err(CatalogError::InvalidResponse(
                 "QQ Music vip_login_base returned no data".to_owned(),
@@ -1612,6 +1625,26 @@ fn qq_response_code(response: &Value) -> Option<i64> {
 
 fn qq_response_data(response: &Value) -> Option<&Value> {
     qq_selected_response_envelope(response).map(|envelope| envelope.data)
+}
+
+/// VIP 查询和登录态校验共用一次 musicu.fcg 请求：VIP 数据固定在 `req_0`，
+/// 登录态在 `req_1`。通用信封选择器会优先靠后的成功响应（适合刷新令牌），
+/// 但这里必须固定读取 `req_0.data`，否则会把 `req_1` 的用户信息当成 VIP 对象。
+fn qq_vip_login_data(response: &Value) -> Option<&Value> {
+    let object = response.as_object()?;
+    if let Some(req_0) = object.get("req_0") {
+        return req_0.as_object().and_then(|envelope| envelope.get("data"));
+    }
+    if let Some(req) = object.get("req") {
+        return Some(
+            req.as_object()
+                .and_then(|envelope| envelope.get("data"))
+                .unwrap_or(req),
+        );
+    }
+    object
+        .get("data")
+        .or_else(|| object.contains_key("identity").then_some(response))
 }
 
 #[derive(Clone, Copy)]
@@ -2778,8 +2811,8 @@ mod tests {
         qq_normalized_uin, qq_refresh_login_type, qq_resolver_ids, qq_response_business_error,
         qq_response_code, qq_response_data, qq_response_has_lyrics, qq_response_payload_object,
         qq_response_requires_auth_refresh, qq_stream_url, qq_validate_login_response,
-        qq_validation_is_rejected, qq_vip_expire_at_ms, random_beacon_id, replace_cookie_alias,
-        replace_cookie_alias_from_values, vip_vip_type_label,
+        qq_validation_is_rejected, qq_vip_expire_at_ms, qq_vip_login_data, random_beacon_id,
+        replace_cookie_alias, replace_cookie_alias_from_values, vip_vip_type_label,
     };
     use crate::catalog::{CatalogError, ProviderAccountStatus, SourceAdapter};
     use crate::credentials::{CredentialStore, ProviderCredential};
@@ -2951,6 +2984,44 @@ mod tests {
         let data = json!({"svip": 0, "star": 0});
 
         assert!(!qq_account_is_vip(&identity, &data));
+    }
+
+    #[test]
+    fn qq_vip_login_data_prefers_req_0_over_a_successful_login_envelope() {
+        let response = json!({
+            "code": 0,
+            "req_0": {
+                "code": 0,
+                "data": {
+                    "svip": 1,
+                    "identity": {"vip": 1, "LMEnd": "2099-07-20 07:50:53"}
+                }
+            },
+            "req_1": {
+                "code": 0,
+                "data": {"info": {"nickname": "placeholder-user"}}
+            }
+        });
+        let data = qq_vip_login_data(&response).unwrap();
+        assert_eq!(data.pointer("/identity/vip"), Some(&json!(1)));
+        assert_eq!(data.get("svip"), Some(&json!(1)));
+        assert!(data.get("info").is_none());
+
+        let root = json!({"code": 0, "data": {"identity": {"vip": 1}}});
+        assert_eq!(
+            qq_vip_login_data(&root).unwrap().pointer("/identity/vip"),
+            Some(&json!(1))
+        );
+        let legacy = json!({"req": {"code": 0, "data": {"identity": {"vip": 1}}}});
+        assert_eq!(
+            qq_vip_login_data(&legacy).unwrap().pointer("/identity/vip"),
+            Some(&json!(1))
+        );
+        let missing_vip_data = json!({
+            "req_0": {"code": 0},
+            "req_1": {"code": 0, "data": {"info": {"nickname": "placeholder-user"}}}
+        });
+        assert!(qq_vip_login_data(&missing_vip_data).is_none());
     }
 
     #[test]
@@ -3134,6 +3205,90 @@ mod tests {
 
         let error = adapter.account_status().await.unwrap_err();
         assert!(matches!(error, CatalogError::CredentialRejected(_)));
+    }
+
+    #[tokio::test]
+    async fn qq_account_status_reports_vip_when_login_validation_envelope_also_succeeds() {
+        let body = json!({
+            "code": 0,
+            "req_0": {
+                "code": 0,
+                "data": {
+                    "svip": 1,
+                    "identity": {
+                        "vip": 1,
+                        "yearflag": 1,
+                        "HugeVip": 0,
+                        "LMEnd": "2099-07-20 07:50:53"
+                    }
+                }
+            },
+            "req_1": {
+                "code": 0,
+                "data": {"info": {"nickname": "placeholder-user"}}
+            }
+        })
+        .to_string();
+        let (endpoint, _requests) = fixture_server(body);
+        let adapter = QqMusicAdapter::with_endpoints(
+            credentials(),
+            Duration::from_secs(2),
+            endpoint.clone(),
+            endpoint,
+        )
+        .unwrap();
+
+        let status = adapter.account_status().await.unwrap().unwrap();
+        assert!(status.logged_in);
+        assert!(status.vip_known);
+        assert!(status.vip);
+        assert_eq!(status.vip_type.as_deref(), Some("绿钻·SVIP·年费"));
+        assert_eq!(
+            status.vip_expire_at_ms,
+            parse_qq_date_ms("2099-07-20 07:50:53")
+        );
+    }
+
+    #[tokio::test]
+    async fn qq_account_status_rejects_vip_envelope_error_when_login_envelope_succeeds() {
+        let body = json!({
+            "code": 0,
+            "req_0": {"code": 1000, "data": {"identity": {"vip": 0}}},
+            "req_1": {"code": 0, "data": {"info": {"nickname": "placeholder-user"}}}
+        })
+        .to_string();
+        let (endpoint, _requests) = fixture_server(body);
+        let adapter = QqMusicAdapter::with_endpoints(
+            credentials(),
+            Duration::from_secs(2),
+            endpoint.clone(),
+            endpoint,
+        )
+        .unwrap();
+
+        let error = adapter.account_status().await.unwrap_err();
+        assert!(matches!(error, CatalogError::CredentialRejected(_)));
+    }
+
+    #[tokio::test]
+    async fn qq_account_status_rejects_missing_vip_data_when_login_envelope_succeeds() {
+        let body = json!({
+            "code": 0,
+            "req_0": {"code": 0},
+            "req_1": {"code": 0, "data": {"info": {"nickname": "placeholder-user"}}}
+        })
+        .to_string();
+        let (endpoint, _requests) = fixture_server(body);
+        let adapter = QqMusicAdapter::with_endpoints(
+            credentials(),
+            Duration::from_secs(2),
+            endpoint.clone(),
+            endpoint,
+        )
+        .unwrap();
+
+        let error = adapter.account_status().await.unwrap_err();
+        assert!(matches!(error, CatalogError::InvalidResponse(_)));
     }
 
     #[test]

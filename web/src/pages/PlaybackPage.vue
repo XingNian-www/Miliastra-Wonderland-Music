@@ -875,6 +875,7 @@ onBeforeUnmount(() => {
 /* 缓存行：左侧信息 + 右侧元信息，按钮只在 hover / 聚焦时显形，
  * 免得每一行都挂着四个按钮把列表读成工具栏。 */
 .playback-mac-cache-list .cache-track-item {
+  flex: 0 0 auto;
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 320px);
   gap: var(--sp-3);

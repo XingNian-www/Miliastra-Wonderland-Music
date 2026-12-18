@@ -395,9 +395,7 @@ impl AppServices {
         self.update_monitor_playback_controller();
         // 主动关游戏：抑制「失联后重启游戏」判定，否则回落阈值一到就会把
         // 刚被闲置退出关掉的游戏重新拉起来，闲置退出等于没做。
-        self.shared
-            .external_chat
-            .suppress_restart_after_intentional_close();
+        self.shared.external_chat.suppress_restart_until_reconnect();
         match self.ui.game_ui.close_window() {
             Ok(()) => self.invalidate_latest_frame(),
             Err(error) => {

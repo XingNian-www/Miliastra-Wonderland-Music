@@ -250,6 +250,8 @@ pub(in crate::composition::application) fn replacement_startup_fallback_due(
 pub(in crate::composition::application) struct AutoGameRestartGuard {
     /// 已经请桥拉起、还在等它真正把游戏拉起来的起点。
     awaiting_bridge_relaunch: Option<Instant>,
+    /// 已请桥拉起后，等待外部聊天源重新接管超时的起点。
+    awaiting_bridge_active: Option<Instant>,
 }
 
 impl AutoGameRestartGuard {
@@ -346,6 +348,25 @@ impl AppServices {
         live_config: &crate::config::AppConfig,
         guard: &mut RecoveryGuard,
     ) -> Result<()> {
+        let chat_source = &live_config.chat_source;
+        let restart_ocr_mode = chat_source.enabled
+            && chat_source.auto_start
+            && chat_source.disconnect_action
+                == crate::config::ChatSourceDisconnectAction::RestartGame;
+        if self.shared.external_chat.is_active() || !restart_ocr_mode {
+            self.shared.external_chat.set_restart_ocr_hold(false);
+            guard.auto_restart.awaiting_bridge_active = None;
+        } else if let Some(waited_since) = guard.auto_restart.awaiting_bridge_active
+            && waited_since.elapsed() >= BRIDGE_RELAUNCH_TIMEOUT
+        {
+            log::warn!(
+                "自动重启游戏后等待 Miliastra-Wonderland-ChatBridge 重新接管超过 {} 秒，已恢复 OCR 聊天识别",
+                BRIDGE_RELAUNCH_TIMEOUT.as_secs()
+            );
+            self.shared.external_chat.suppress_restart_until_reconnect();
+            guard.auto_restart.awaiting_bridge_active = None;
+        }
+
         // 走桥的重启：关闭游戏后由这里显式请桥拉起（桥自己创建游戏进程并注入 DLL）。
         //
         // 注意**不能**把「桥还在监听」当成已拉起：游戏刚关掉的那段时间桥进程
@@ -356,11 +377,11 @@ impl AppServices {
         // 等待阶段**不受冷却约束**：冷却只挡「再次触发重启」，不挡「把游戏拉起来」，
         // 否则刚重启完就进冷却，桥永远不会被请求拉起。
         if let Some(waited_since) = guard.auto_restart.awaiting_bridge_relaunch {
-            let chat_source = &live_config.chat_source;
             if !chat_source.enabled || !chat_source.auto_start {
                 log::warn!(
                     "自动重启游戏中止：外部聊天源或「自动启动聊天桥」已被关闭，没有任何路径能把游戏重新拉起来；如需恢复请手动启动游戏"
                 );
+                self.shared.external_chat.set_restart_ocr_hold(false);
                 guard.auto_restart.awaiting_bridge_relaunch = None;
             } else if waited_since.elapsed() >= BRIDGE_RELAUNCH_TIMEOUT {
                 // 桥一直不肯拉起（DLL 缺失、游戏文件损坏、闸门永久卡住等）：
@@ -369,6 +390,7 @@ impl AppServices {
                     "自动重启游戏失败：等待 Miliastra-Wonderland-ChatBridge 重新拉起游戏超过 {} 秒，已停止重试；请检查聊天桥与游戏是否可正常启动",
                     BRIDGE_RELAUNCH_TIMEOUT.as_secs()
                 );
+                self.shared.external_chat.suppress_restart_until_reconnect();
                 guard.auto_restart.awaiting_bridge_relaunch = None;
             } else {
                 match crate::runtime::chat_source::launcher::ensure_running(
@@ -380,6 +402,7 @@ impl AppServices {
                             "自动重启游戏：已请 Miliastra-Wonderland-ChatBridge 重新拉起游戏并注入 DLL"
                         );
                         guard.auto_restart.awaiting_bridge_relaunch = None;
+                        guard.auto_restart.awaiting_bridge_active = Some(Instant::now());
                         // 游戏刚被拉起：此刻麦克风与音乐播放都还是关闭状态，
                         // 不提醒玩家会以为功能坏了。播报走延迟队列，等界面就绪再发出。
                         self.announce_game_restarted();
@@ -479,6 +502,10 @@ impl AppServices {
                     threshold.as_secs(),
                     RecoveryTrigger::ExternalChatDisconnect.chinese_name()
                 );
+                if relaunch == GameRelaunch::ViaChatBridge {
+                    self.shared.external_chat.set_restart_ocr_hold(true);
+                    guard.auto_restart.awaiting_bridge_active = None;
+                }
                 self.close_game_for_restart(
                     "外部聊天源失联超过回落阈值",
                     &self.shared.external_chat,

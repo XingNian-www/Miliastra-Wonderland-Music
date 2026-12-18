@@ -199,7 +199,7 @@
         },
         {
           "path": "src/composition/application/external_chat.rs",
-          "count": 16
+          "count": 19
         },
         {
           "path": "src/composition/application/formal_task.rs",
@@ -207,7 +207,7 @@
         },
         {
           "path": "src/composition/application/listener/recovery_guard.rs",
-          "count": 2
+          "count": 3
         },
         {
           "path": "src/composition/application/playback.rs",
@@ -2076,8 +2076,8 @@
       "pub_items": 1
     },
     "src/composition/application/external_chat.rs": {
-      "lines": 3846,
-      "pub_items": 52
+      "lines": 3945,
+      "pub_items": 51
     },
     "src/composition/application/formal_task.rs": {
       "lines": 1539,
@@ -2104,7 +2104,7 @@
       "pub_items": 16
     },
     "src/composition/application/shared_observer.rs": {
-      "lines": 763,
+      "lines": 769,
       "pub_items": 2
     },
     "src/composition/application/shutdown.rs": {
@@ -2120,7 +2120,7 @@
       "pub_items": 0
     },
     "src/composition/application/tasks.rs": {
-      "lines": 1400,
+      "lines": 1398,
       "pub_items": 25
     },
     "src/composition/application/workers.rs": {
@@ -2144,7 +2144,7 @@
       "pub_items": 2
     },
     "src/composition/application/listener/recovery_guard.rs": {
-      "lines": 522,
+      "lines": 549,
       "pub_items": 27
     },
     "src/config/ai.rs": {

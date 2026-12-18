@@ -164,6 +164,8 @@ struct ExternalChatInner {
     watermark: AtomicU64,
     /// 是否已建立过水位。
     watermark_set: AtomicBool,
+    /// 自动重启游戏期间暂时不恢复 OCR；失联起点被清掉后继续用本标记跳过 OCR。
+    restart_ocr_hold: AtomicBool,
     /// 最后一次收到事件的时间（毫秒时间戳），用于判断断线时长。
     last_seen_ms: AtomicU64,
     /// 注入用的保留会话号；重连且需要丢弃旧墓碑时递增。
@@ -211,6 +213,7 @@ impl Default for ExternalChatInner {
             last_sequence: AtomicU64::new(0),
             watermark: AtomicU64::new(0),
             watermark_set: AtomicBool::new(false),
+            restart_ocr_hold: AtomicBool::new(false),
             last_seen_ms: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             host_boot_id: Mutex::new(None),
@@ -274,6 +277,19 @@ impl ExternalChatState {
         self.inner.active.load(Ordering::Acquire)
     }
 
+    fn has_ever_connected(&self) -> bool {
+        self.inner.ever_connected.load(Ordering::Acquire)
+    }
+
+    fn restart_ocr_held(&self) -> bool {
+        self.inner.restart_ocr_hold.load(Ordering::Acquire)
+    }
+
+    /// 自动重启游戏开始后保持跳过 OCR，直到重新接管或恢复失败/配置关闭。
+    pub(crate) fn set_restart_ocr_hold(&self, hold: bool) {
+        self.inner.restart_ocr_hold.store(hold, Ordering::Release);
+    }
+
     /// 仅供测试：把状态置成"已接管"，用于验证依赖该信号的决策分支。
     #[cfg(test)]
     pub(crate) fn mark_active_for_test(&self) {
@@ -328,7 +344,7 @@ impl ExternalChatState {
     /// 不必等到"完全接管"：闲置退出关掉游戏后，玩家手动重开时桥会重新握手，
     /// 那一刻就说明游戏回来了。若只在 `set_active(true)` 解除，一旦桥没接上
     /// （DLL 未注入 / 桥没运行），抑制会**永久**生效，把失联重启能力整体关死。
-    pub(crate) fn lift_restart_suppression(&self) {
+    fn lift_restart_suppression(&self) {
         self.inner
             .restart_suppressed
             .store(false, Ordering::Release);
@@ -345,13 +361,14 @@ impl ExternalChatState {
         }
     }
 
-    /// 主动关掉游戏之后抑制「失联重启」判定（闲置退出用）。
+    /// 主动关掉游戏或自动重启失败/超时后抑制「失联重启」判定直到重新连上。
     ///
     /// 与 [`Self::clear_loss`] 的区别：`clear_loss` 只是重新计时（下一次失联还会
     /// 触发），这里是**彻底不判**，直到聊天源重新连上。
-    pub(crate) fn suppress_restart_after_intentional_close(&self) {
+    pub(crate) fn suppress_restart_until_reconnect(&self) {
         self.inner.restart_suppressed.store(true, Ordering::Release);
         self.inner.lost_since_ms.store(0, Ordering::Release);
+        self.set_restart_ocr_hold(false);
     }
 
     /// 失联起点（毫秒时间戳）；当前没在失联为 None。
@@ -363,7 +380,7 @@ impl ExternalChatState {
         (since != 0).then_some(since)
     }
 
-    pub(crate) fn restart_suppressed(&self) -> bool {
+    fn restart_suppressed(&self) -> bool {
         self.inner.restart_suppressed.load(Ordering::Acquire)
     }
 
@@ -376,6 +393,7 @@ impl ExternalChatState {
         if active {
             self.inner.ever_connected.store(true, Ordering::Release);
             self.inner.lost_since_ms.store(0, Ordering::Release);
+            self.set_restart_ocr_hold(false);
             // 重新连上说明游戏已经回来了（手动或自动拉起），解除闲置退出的抑制。
             self.inner
                 .restart_suppressed
@@ -394,6 +412,8 @@ impl ExternalChatState {
                 if active { "已接管" } else { "已退出" },
                 if active {
                     "OCR 聊天内容识别停止，界面识别继续"
+                } else if self.restart_ocr_held() {
+                    "按自动重启游戏策略暂不恢复 OCR，等待游戏恢复"
                 } else {
                     "恢复 OCR 聊天识别"
                 }
@@ -1374,7 +1394,7 @@ fn run(
             // 否则聊天完全失聪。阈值每轮读 live 快照，热更新后下一次判定生效。
             let lease = Duration::from_millis(super::live_chat_source_lease_ms(live_configs));
             if last_event_at.elapsed() > lease {
-                state.set_active(false);
+                deactivate_source(&state, live_configs);
             }
             // H2：active 期间每 5 秒带 token 核实游戏是否真的接入。
             //
@@ -1389,9 +1409,9 @@ fn run(
                         last_event_at = Instant::now();
                     }
                     Ok(_) => {
-                        state.set_active(false);
+                        deactivate_source(&state, live_configs);
                         log::warn!(
-                            "外部聊天源健康检查显示游戏已断开（gameConnected=false），已恢复 OCR 聊天识别；WS 保持连接，等待游戏重新接入"
+                            "外部聊天源健康检查显示游戏已断开（gameConnected=false），已退出接管；WS 保持连接，等待游戏重新接入"
                         );
                     }
                     Err(error) => {
@@ -1444,7 +1464,7 @@ fn run(
                     // 租约到期兜底。这样既不会因为 30 秒一次的 Ping 造成
                     // 「已退出 → 已接管」抖动，也不会在游戏未接入时空转接管。
                     if !source.is_connected() {
-                        state.set_active(false);
+                        deactivate_source(&state, live_configs);
                     }
                     continue;
                 }
@@ -1454,7 +1474,7 @@ fn run(
                         "外部聊天源读取失败，{}ms 后重连：{error:#}",
                         reconnect.as_millis()
                     );
-                    state.set_active(false);
+                    deactivate_source(&state, live_configs);
                     // 重连前重置：旧墓碑与会话号都不再适用于新连接。
                     state.bump_epoch();
                     reset_after_source_change(&timeline);
@@ -1474,6 +1494,7 @@ fn run(
     }
     // 停止接管并恢复 OCR：线程退出后没人再刷新租约，若仍停留在「已接管」，
     // 观察线程会一直跳过 OCR 聊天识别，聊天静默失聪。
+    state.set_restart_ocr_hold(false);
     state.set_active(false);
     log::debug!("外部聊天源线程已停止，接管状态已清除，聊天识别交回 OCR");
 }
@@ -1527,16 +1548,16 @@ fn handle_connected(
             true
         }
         Ok(_) => {
-            state.set_active(false);
+            deactivate_source(state, delivery.live_configs);
             log::warn!(
-                "外部聊天源握手完成但游戏尚未接入（gameConnected=false），保持 OCR 聊天识别，等待游戏接入"
+                "外部聊天源握手完成但游戏尚未接入（gameConnected=false），暂不接管，等待游戏接入"
             );
             false
         }
         Err(error) => {
-            state.set_active(false);
+            deactivate_source(state, delivery.live_configs);
             log::warn!(
-                "外部聊天源握手完成但读取 /health 失败，暂不接管 OCR（避免游戏未接入时静默失聪）：{error:#}"
+                "外部聊天源握手完成但读取 /health 失败，暂不接管（避免游戏未接入时静默失聪）：{error:#}"
             );
             false
         }
@@ -2227,8 +2248,32 @@ fn reset_after_source_change(timeline: &ChatTimeline) {
 }
 
 /// 供观察线程使用的"是否跳过 OCR"查询。
-pub(crate) fn should_skip_ocr(state: &ExternalChatState) -> bool {
-    state.is_active()
+///
+/// 普通模式仍由接管状态决定；配置为「自动重启游戏」时，曾经接管过的链路断开后
+/// 不能立刻把聊天交回 OCR，否则自动重启还没完成就会先发生 OCR 回落。
+pub(crate) fn should_skip_ocr(state: &ExternalChatState, chat_source: &ChatSourceConfig) -> bool {
+    if !chat_source.enabled
+        || !chat_source.auto_start
+        || chat_source.disconnect_action != crate::config::ChatSourceDisconnectAction::RestartGame
+    {
+        return state.is_active();
+    }
+    state.is_active() || state.lost_for().is_some() || state.restart_ocr_held()
+}
+
+/// 外部聊天源暂时失效时的状态收口。
+fn deactivate_source(state: &ExternalChatState, live_configs: &crate::config::LiveConfigs) {
+    let snapshot = live_configs.snapshot();
+    let chat_source = &snapshot.chat_source;
+    if chat_source.enabled
+        && chat_source.auto_start
+        && chat_source.disconnect_action == crate::config::ChatSourceDisconnectAction::RestartGame
+        && state.has_ever_connected()
+        && !state.restart_suppressed()
+    {
+        state.set_restart_ocr_hold(true);
+    }
+    state.set_active(false);
 }
 
 /// 让观察线程在接管期间发布空帧而不是 `publish_no_chat`。
@@ -2517,8 +2562,9 @@ mod tests {
     fn inactive_state_does_not_skip_ocr() {
         // 默认未接管：观察线程必须继续走 OCR，否则聊天完全没输入。
         let state = ExternalChatState::default();
+        let chat_source = ChatSourceConfig::default();
         assert!(!state.is_active());
-        assert!(!should_skip_ocr(&state));
+        assert!(!should_skip_ocr(&state, &chat_source));
     }
 
     #[test]
@@ -2527,10 +2573,63 @@ mod tests {
         // `shared_observer` 把这个判断放在 `passive_layout` **之前**，
         // 因为布局判定要扫整块气泡像素，接管期间它的结果只用于日志。
         let state = ExternalChatState::default();
+        let chat_source = ChatSourceConfig::default();
         state.mark_active_for_test();
         assert!(state.is_active());
-        assert!(should_skip_ocr(&state));
+        assert!(should_skip_ocr(&state, &chat_source));
         assert!(state.supplies_hall_messages());
+    }
+
+    #[test]
+    fn restart_game_keeps_ocr_skipped_during_takeover_gap_until_recovery_ends() {
+        use crate::config::ChatSourceDisconnectAction;
+
+        let state = ExternalChatState::default();
+        let restart_config = ChatSourceConfig {
+            enabled: true,
+            auto_start: true,
+            disconnect_action: ChatSourceDisconnectAction::RestartGame,
+            ..ChatSourceConfig::default()
+        };
+        assert!(
+            !should_skip_ocr(&state, &restart_config),
+            "从未接管过时不能跳过 OCR，否则桥未起来会静默失聪"
+        );
+        state.set_active(true);
+        assert!(should_skip_ocr(&state, &restart_config));
+        state.set_active(false);
+        assert!(
+            should_skip_ocr(&state, &restart_config),
+            "自动重启游戏配置下，链路断开后不得立刻回退 OCR"
+        );
+        state.set_restart_ocr_hold(true);
+        state.clear_loss();
+        assert!(
+            should_skip_ocr(&state, &restart_config),
+            "清掉失联起点后仍要等待桥重新接管"
+        );
+        state.set_active(true);
+        assert!(should_skip_ocr(&state, &restart_config));
+
+        state.set_restart_ocr_hold(true);
+        state.set_active(false);
+        state.suppress_restart_until_reconnect();
+        assert!(
+            !should_skip_ocr(&state, &restart_config),
+            "闲置退出抑制自动重启后应恢复 OCR"
+        );
+
+        state.mark_active_for_test();
+        state.set_active(false);
+        state.set_restart_ocr_hold(true);
+        let fallback_config = ChatSourceConfig {
+            disconnect_action: ChatSourceDisconnectAction::FallbackOcr,
+            ..restart_config
+        };
+        assert!(
+            !should_skip_ocr(&state, &fallback_config),
+            "回落 OCR 配置仍按原行为在退出接管后恢复 OCR"
+        );
     }
 
     #[test]
@@ -2576,7 +2675,7 @@ mod tests {
         );
 
         // 闲置退出主动关游戏：抑制后不再报告失联，避免把游戏重新拉起来。
-        state.suppress_restart_after_intentional_close();
+        state.suppress_restart_until_reconnect();
         assert!(state.lost_for().is_none(), "主动关游戏后不得再判失联");
         assert!(state.restart_suppressed());
 
@@ -2617,7 +2716,7 @@ mod tests {
         let state = ExternalChatState::default();
         state.set_active(true); // 曾经连上过
         state.set_active(false); // 链路断了，记下失联起点
-        state.suppress_restart_after_intentional_close(); // 闲置退出关游戏：抑制 + 清起点
+        state.suppress_restart_until_reconnect(); // 闲置退出关游戏：抑制 + 清起点
         assert!(state.restart_suppressed());
         assert!(state.lost_for().is_none(), "抑制期间不判失联");
 

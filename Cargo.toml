@@ -10,7 +10,7 @@ resolver = "3"
 
 [package]
 name = "miliastra-wonderland-music"
-version = "7.9.0-dev.1"
+version = "7.9.0"
 edition = "2024"
 license = "MIT"
 

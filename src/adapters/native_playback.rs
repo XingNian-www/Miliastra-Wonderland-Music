@@ -472,6 +472,31 @@ mod tests {
     }
 
     #[test]
+    fn multi_artist_separator_keyword_picks_eligible_candidate() {
+        let mut target = test_candidate("占位测试曲", "miliastra://track/qqmusic/1");
+        target.metadata.artists = vec![
+            "占位歌手甲".to_string(),
+            "占位歌手乙".to_string(),
+            "占位歌手丙".to_string(),
+        ];
+        target.eligibility = PlaybackEligibility::Eligible;
+        for separator in ["/", "、", "&", ",", "，", ";", "；", "|"] {
+            let keyword =
+                format!("占位测试曲 占位歌手甲{separator}占位歌手乙{separator}占位歌手丙");
+            let picked = pick_playable_candidate(&keyword, vec![target.clone()]);
+            assert!(
+                picked.is_some(),
+                "separator={separator} 多歌手关键词应当选中 eligible 候选"
+            );
+            assert_eq!(
+                picked.unwrap().candidate.track_ref.key.id,
+                "1",
+                "separator={separator} 应选中目标候选"
+            );
+        }
+    }
+
+    #[test]
     fn provider_list_accepts_the_ai_multi_platform_source() {
         assert_eq!(
             providers("qqmusic,netease,bilibili").unwrap(),

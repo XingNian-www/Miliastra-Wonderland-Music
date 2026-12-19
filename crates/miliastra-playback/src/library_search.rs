@@ -17,6 +17,22 @@ fn normalize(value: &str) -> String {
     miliastra_kernel::text::normalize_folded(value)
 }
 
+/// 匹配时把列表分隔符（多歌手之间的 `/`、`、`、`&`、`,`、`;`、`|` 等）
+/// 归一成空格：聊天里「歌曲 甲/乙/丙」的分隔符不应被当成词的一部分。
+/// 全角逗号/分号已由 `normalize_folded` 折成半角，这里同时兼容全角写法。
+fn normalize_match(value: &str) -> String {
+    normalize(value)
+        .chars()
+        .map(|ch| match ch {
+            '/' | '、' | '&' | ',' | ';' | '|' | '／' | '＆' | '，' | '；' | '｜' => ' ',
+            other => other,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// 连写片段短于这个长度时，必须等于整个字段，避免把关键词拆成无意义碎片。
 const MIN_JOINED_PIECE_CHARS: usize = 2;
 /// 连写关键词过长时不再做片段覆盖，交给 AI 语义改写后的二次搜索处理。
@@ -62,16 +78,16 @@ fn covers_joined_fields(keyword: &str, fields: &[String]) -> bool {
 /// 在命中的基础上再分层：完全相同 1.0；关键词连续出现在歌名 0.9；
 /// 每个词都落在歌名或歌手 0.6；只能靠连写片段拼出（OCR 丢空格）0.5；不命中 0.0。
 pub fn keyword_match_score(keyword: &str, title: &str, artists: &[String]) -> f64 {
-    let keyword = normalize(keyword);
+    let keyword = normalize_match(keyword);
     let terms: Vec<_> = keyword.split_whitespace().collect();
     if terms.is_empty() || terms.len() > 16 || keyword.chars().count() > 256 {
         return 0.0;
     }
-    let title = normalize(title);
+    let title = normalize_match(title);
     if title.is_empty() {
         return 0.0;
     }
-    let joined_artists = normalize(&artists.join(" "));
+    let joined_artists = normalize_match(&artists.join(" "));
     let compact_keyword = compact(&keyword);
     let (compact_title, compact_artists) = (compact(&title), compact(&joined_artists));
     let forward = format!("{compact_title}{compact_artists}");
@@ -84,7 +100,7 @@ pub fn keyword_match_score(keyword: &str, title: &str, artists: &[String]) -> f6
     fields.extend(
         artists
             .iter()
-            .map(|artist| compact(&normalize(artist)))
+            .map(|artist| compact(&normalize_match(artist)))
             .filter(|field| !field.is_empty()),
     );
     let joined_covered =
@@ -452,5 +468,66 @@ mod tests {
         );
         assert_eq!(keyword_match_score("晴天", "降生", &artists), 0.0);
         assert_eq!(keyword_match_score("降生 纯享版", "", &artists), 0.0);
+    }
+
+    #[test]
+    fn keyword_match_score_splits_multi_artist_list_separators() {
+        let title = "占位测试曲";
+        let artists = vec![
+            "占位歌手甲-子".to_string(),
+            "占位歌手乙".to_string(),
+            "占位歌手丙".to_string(),
+        ];
+        // 「标题 甲/乙/丙」归一后与歌名 + 分离歌手元数据完全一致。
+        assert_eq!(
+            keyword_match_score(
+                "占位测试曲 占位歌手甲-子/占位歌手乙/占位歌手丙",
+                title,
+                &artists,
+            ),
+            1.0
+        );
+        // 其它常见分隔符至少命中，不因分隔符整段失配。
+        for separator in ["、", "&", ",", "，", ";", "；", "|"] {
+            let keyword =
+                format!("占位测试曲 占位歌手甲-子{separator}占位歌手乙{separator}占位歌手丙");
+            assert!(
+                keyword_match_score(&keyword, title, &artists) > 0.0,
+                "separator={separator} 应当命中多歌手关键词"
+            );
+        }
+        // 歌手顺序与元数据不同：所有词仍落在歌名/歌手，得 0.6。
+        assert_eq!(
+            keyword_match_score(
+                "占位测试曲 占位歌手丙/占位歌手甲-子/占位歌手乙",
+                title,
+                &artists,
+            ),
+            0.6
+        );
+        // 无空格连写 + 分隔符：未能整体完全一致时仍可通过连写分词命中（0.5）。
+        for separator in ["/", "、", "&", ","] {
+            let keyword = format!("占位测试曲占位歌手甲-子{separator}占位歌手乙");
+            assert_eq!(
+                keyword_match_score(&keyword, title, &artists),
+                0.5,
+                "separator={separator} 连写应通过 WordBreak 命中"
+            );
+        }
+        // 连写涵盖全部歌手时按整体覆盖得 1.0。
+        assert_eq!(
+            keyword_match_score(
+                "占位测试曲占位歌手甲-子/占位歌手乙/占位歌手丙",
+                title,
+                &artists,
+            ),
+            1.0
+        );
+        // 不相关词与空标题保持 0.0，艺名内部 hyphen 不影响精确匹配。
+        assert_eq!(keyword_match_score("占位无关词", title, &artists), 0.0);
+        assert_eq!(
+            keyword_match_score("占位测试曲 占位歌手甲-子/占位歌手乙", "", &artists),
+            0.0
+        );
     }
 }

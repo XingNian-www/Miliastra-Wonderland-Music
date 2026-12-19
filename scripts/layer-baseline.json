@@ -2012,7 +2012,7 @@
       "pub_items": 8
     },
     "src/adapters/native_playback.rs": {
-      "lines": 539,
+      "lines": 564,
       "pub_items": 3
     },
     "src/adapters/player.rs": {

@@ -138,20 +138,17 @@ const KUGOU_WEB_UA: &str =
 const URL_SEARCH: &str = "https://gateway.kugou.com/v2/search/song";
 const URL_SONG_STREAM: &str = "https://gateway.kugou.com/v5/url";
 /// 官方 VIP 私密取流端点；Lite 的 /v5/url 无法给出地址时作为兜底。
-const URL_PRIV_SONG_STREAM: &str = "https://tracker.kugou.com/v6/priv_url";
+const URL_PRIV_SONG_STREAM: &str = "https://gateway.kugou.com/v6/priv_url";
+/// VIP 私密取流经网关转发到 tracker 服务，与官方客户端行为一致。
+const KUGOU_PRIV_SONG_STREAM_ROUTER: &str = "tracker.kugou.com";
 const URL_SEARCH_LYRIC: &str = "https://lyrics.kugou.com/v1/search";
 const URL_DOWNLOAD_LYRIC: &str = "https://lyrics.kugou.com/download";
 const URL_WEB_SONGINFO: &str = "https://wwwapi.kugou.com/play/songinfo";
 const URL_YOUTH_UNION_VIP: &str = "https://kugouvip.kugou.com/v1/get_union_vip";
-const URL_YOUTH_VIP: &str = "https://gateway.kugou.com/youth/v1/ad/play_report";
+const URL_YOUTH_VIP_CLAIM: &str =
+    "https://gateway.kugou.com/youth/v1/recharge/receive_vip_listen_song";
 const URL_YOUTH_VIP_UPGRADE: &str =
     "https://gateway.kugou.com/youth/v1/listen_song/upgrade_vip_reward";
-
-/// 测试版（概念版/lite）广告领取 VIP 的广告位 ID（官方 youth_vip.js 固定值）。
-const KUGOU_VIP_AD_ID: u64 = 12_307_537_187;
-
-/// 广告播放时长（毫秒），官方固定 30 秒。
-const KUGOU_VIP_AD_PLAY_MS: u64 = 30_000;
 
 /// 酷狗账户/VIP 服务返回的脱敏状态。
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -166,7 +163,7 @@ pub struct KugouAccountStatus {
     pub listen_report_available: bool,
 }
 
-/// 测试版（概念版/lite）VIP 领取结果（广告播放领取）。
+/// 测试版（概念版/lite）VIP 领取/升级结果。
 #[derive(Clone, Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KugouListenReport {
@@ -204,16 +201,6 @@ struct KugouDeviceIdentity {
     guid: String,
     dev: String,
     mac: String,
-}
-
-/// 以下请求体结构刻意遵循对应 KuGouMusicApi JavaScript 模块的属性顺序。
-/// Android 签名覆盖序列化后的请求体字节，因此字段顺序不同的等价 JSON 对象
-/// 不能直接替换发送。
-#[derive(Serialize)]
-struct KugouAdPlayReportBody {
-    ad_id: u64,
-    play_end: u64,
-    play_start: u64,
 }
 
 /// /v6/priv_url 请求体；字段顺序沿用官方客户端，Android 签名覆盖该请求体文本。
@@ -1320,40 +1307,51 @@ impl KugouAdapter {
         validate_web_credential_response(&response)
     }
 
-    fn web_union_vip_params(
+    fn union_vip_query() -> Vec<(&'static str, String)> {
+        vec![
+            ("busi_type", "concept".to_owned()),
+            ("opt_product_types", "dvip,qvip".to_owned()),
+            ("product_type", "svip".to_owned()),
+        ]
+    }
+
+    fn union_vip_params(
         credential: &ProviderCredential,
     ) -> Result<BTreeMap<String, String>, CatalogError> {
-        // union-VIP 端点位于不同 Web 域名，但要求与 play/songinfo 相同的签名 Web 会话格式。
-        // 仅携带 Cookie 的请求会返回 20010，且不包含会员数据。
-        let mut params = Self::web_songinfo_params(credential, None)?;
-        params.insert("busi_type".to_owned(), "concept".to_owned());
-        params.insert("opt_product_types".to_owned(), "dvip,qvip".to_owned());
-        params.insert("product_type".to_owned(), "svip".to_owned());
-        let signature = kugou_web_signature(&params);
-        params.insert("signature".to_owned(), signature);
-        Ok(params)
+        // 概念版会员端点使用 Android 签名与设备查询参数，不携带 Web Cookie。
+        Ok(Self::signed_params(
+            Some(credential),
+            Self::union_vip_query(),
+            "",
+        ))
+    }
+
+    fn union_vip_request(
+        client: &Client,
+        credential: &ProviderCredential,
+    ) -> Result<reqwest::RequestBuilder, CatalogError> {
+        let params = Self::union_vip_params(credential)?;
+        Ok(Self::apply_device_headers(
+            client.get(URL_YOUTH_UNION_VIP).query(&params),
+            &params,
+        ))
     }
 
     async fn web_union_vip_json(
         &self,
         credential: &ProviderCredential,
     ) -> Result<Value, CatalogError> {
-        let params = Self::web_union_vip_params(credential)?;
-        if let Some(value) = self
-            .web_get_direct(URL_YOUTH_UNION_VIP, &params, credential)
-            .await?
-        {
-            return Ok(value);
-        }
-        if let Some(executable) = self.login_helper_executable.as_deref() {
-            let url = Self::web_request_url(URL_YOUTH_UNION_VIP, &params)?;
-            return self
-                .web_request_via_helper(url, credential, executable)
-                .await;
-        }
-        Err(kugou_verification_error(
-            "ssa challenge without a WebView2 login helper",
-        ))
+        let request = Self::union_vip_request(&self.client, credential)?;
+        ensure_kugou_verification_window()?;
+        pace_kugou_request().await;
+        let response = request.send().await.map_err(classify_request_error)?;
+        classify_status(&response)?;
+        let value = response
+            .json::<Value>()
+            .await
+            .map_err(|error| CatalogError::InvalidResponse(error.to_string()))?;
+        classify_business_response(&value)?;
+        Ok(value)
     }
 
     async fn get_json_direct(
@@ -1928,7 +1926,7 @@ impl KugouAdapter {
         let vip_type = cookie_value("vip_type")
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0);
-        let normalized_hash = hash.to_ascii_lowercase();
+        let resource_hash = hash.to_owned();
         let body = KugouPrivUrlBody {
             area_code: "1".to_owned(),
             behavior: "play".to_owned(),
@@ -1950,7 +1948,7 @@ impl KugouAdapter {
                 album_audio_id: album_audio_id.to_owned(),
                 collect_list_id: "3".to_owned(),
                 collect_time: clienttime_ms,
-                hash: normalized_hash.clone(),
+                hash: resource_hash.clone(),
                 id: 0,
                 page_id: 1,
                 resource_type: "audio".to_owned(),
@@ -1961,7 +1959,7 @@ impl KugouAdapter {
                 auth: String::new(),
                 is_free_part: 0,
                 key: kugou_stream_key(
-                    &normalized_hash,
+                    &resource_hash,
                     &Self::credential_mid(Some(credential)),
                     if userid.is_empty() { "0" } else { userid },
                     KUGOU_ANDROID_APPID,
@@ -1985,6 +1983,26 @@ impl KugouAdapter {
         serialize_kugou_body(&body)
     }
 
+    fn priv_url_request(
+        client: &Client,
+        credential: &ProviderCredential,
+        hash: &str,
+        album_audio_id: &str,
+        clienttime_ms: u64,
+    ) -> Result<reqwest::RequestBuilder, CatalogError> {
+        let body = Self::priv_url_body(credential, hash, album_audio_id, clienttime_ms)?;
+        let signed = Self::signed_params(Some(credential), Vec::new(), &body);
+        Ok(Self::apply_device_headers(
+            client
+                .post(URL_PRIV_SONG_STREAM)
+                .query(&signed)
+                .header("Content-Type", "application/json")
+                .header("x-router", KUGOU_PRIV_SONG_STREAM_ROUTER)
+                .body(body),
+            &signed,
+        ))
+    }
+
     /// 请求 /v6/priv_url：默认参数与 Android 签名由通用 POST 路径补齐。
     async fn get_priv_song_url(
         &self,
@@ -1996,16 +2014,22 @@ impl KugouAdapter {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_millis() as u64)
             .unwrap_or(0);
-        let body = Self::priv_url_body(credential, hash, album_audio_id, clienttime_ms)?;
-        let (value, _headers) = self
-            .post_json_text_direct_with_headers(
-                URL_PRIV_SONG_STREAM,
-                Vec::new(),
-                Some(&body),
-                Some(credential),
-                &[],
-            )
-            .await?;
+        let request = Self::priv_url_request(
+            &self.client,
+            credential,
+            hash,
+            album_audio_id,
+            clienttime_ms,
+        )?;
+        ensure_kugou_verification_window()?;
+        pace_kugou_request().await;
+        let response = request.send().await.map_err(classify_request_error)?;
+        classify_status(&response)?;
+        let value = response
+            .json::<Value>()
+            .await
+            .map_err(|error| CatalogError::InvalidResponse(error.to_string()))?;
+        classify_business_response(&value)?;
         Ok(value)
     }
 
@@ -2063,51 +2087,76 @@ impl KugouAdapter {
         self.web_songinfo_json(credential, None).await
     }
 
-    /// 测试版（概念版/lite）广告播放领取 VIP：上报一次完整广告播放（约 30 秒）。
+    fn claim_vip_query(epoch_seconds: u64) -> Vec<(&'static str, String)> {
+        let (year, month, day) =
+            miliastra_kernel::date_time::utc8_date(epoch_seconds.min(i64::MAX as u64) as i64);
+        vec![
+            ("source_id", "90139".to_owned()),
+            ("receive_day", format!("{year:04}-{month:02}-{day:02}")),
+        ]
+    }
+
+    fn claim_vip_request(
+        client: &Client,
+        credential: &ProviderCredential,
+        query: Vec<(&'static str, String)>,
+    ) -> Result<reqwest::RequestBuilder, CatalogError> {
+        let signed = Self::signed_params(Some(credential), query, "");
+        Ok(Self::apply_device_headers(
+            client
+                .post(URL_YOUTH_VIP_CLAIM)
+                .query(&signed)
+                .header("Content-Type", "application/x-www-form-urlencoded"),
+            &signed,
+        ))
+    }
+
+    async fn claim_vip_once(
+        &self,
+        credential: &ProviderCredential,
+        query: Vec<(&'static str, String)>,
+    ) -> Result<Value, CatalogError> {
+        let request = Self::claim_vip_request(&self.client, credential, query)?;
+        ensure_kugou_verification_window()?;
+        pace_kugou_request().await;
+        let response = request.send().await.map_err(classify_request_error)?;
+        classify_status(&response)?;
+        let value = response
+            .json::<Value>()
+            .await
+            .map_err(|error| CatalogError::InvalidResponse(error.to_string()))?;
+        classify_business_response(&value)?;
+        Ok(value)
+    }
+
+    fn finalize_listen_report(&self, report: KugouListenReport) -> KugouListenReport {
+        if report.accepted {
+            self.invalidate_account_cache();
+        }
+        report
+    }
+
+    fn invalidate_account_cache(&self) {
+        if let Ok(mut guard) = self.account_cache.lock() {
+            guard.invalidate();
+        }
+    }
+
+    /// 测试版（概念版/lite）按日领取 VIP。
     pub async fn claim_vip(&self) -> Result<KugouListenReport, CatalogError> {
         let credential = self.credential()?;
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(0);
-        let body = serialize_kugou_body(&KugouAdPlayReportBody {
-            ad_id: KUGOU_VIP_AD_ID,
-            play_end: now_ms,
-            play_start: now_ms.saturating_sub(KUGOU_VIP_AD_PLAY_MS),
-        })?;
-        let value = match self
-            .post_json_text_direct_with_headers(
-                URL_YOUTH_VIP,
-                Vec::new(),
-                Some(&body),
-                Some(&credential),
-                &[],
-            )
-            .await
-        {
-            Ok((value, _)) => value,
+        let query = Self::claim_vip_query(epoch_secs());
+        let value = match self.claim_vip_once(&credential, query.clone()).await {
+            Ok(value) => value,
             // token 过期/被拒时先续期再重试一次：领取 VIP 是用户显式动作，
             // 值得为一次可能的续期多花一个请求。
             Err(CatalogError::CredentialRejected(_)) => {
                 let refreshed = self.refresh_token(&credential).await?;
-                let body = serialize_kugou_body(&KugouAdPlayReportBody {
-                    ad_id: KUGOU_VIP_AD_ID,
-                    play_end: now_ms,
-                    play_start: now_ms.saturating_sub(KUGOU_VIP_AD_PLAY_MS),
-                })?;
-                self.post_json_text_direct_with_headers(
-                    URL_YOUTH_VIP,
-                    Vec::new(),
-                    Some(&body),
-                    Some(&refreshed),
-                    &[],
-                )
-                .await?
-                .0
+                self.claim_vip_once(&refreshed, query).await?
             }
             Err(error) => return Err(error),
         };
-        Ok(parse_listen_report(&value, "酷狗已接受广告播放上报"))
+        Ok(self.finalize_listen_report(parse_listen_report(&value, "酷狗已接受今日 VIP 领取请求")))
     }
 
     /// 测试版（概念版/lite）升级 VIP：听歌奖励升级。
@@ -2133,7 +2182,7 @@ impl KugouAdapter {
             }
             Err(error) => return Err(error),
         };
-        Ok(parse_listen_report(&value, "酷狗已接受升级请求"))
+        Ok(self.finalize_listen_report(parse_listen_report(&value, "酷狗已接受升级请求")))
     }
 
     /// 请求向手机号发送登录验证码（概念版）。
@@ -2803,9 +2852,7 @@ impl SourceAdapter for KugouAdapter {
     }
 
     fn invalidate_account_status(&self) {
-        if let Ok(mut guard) = self.account_cache.lock() {
-            guard.invalidate();
-        }
+        self.invalidate_account_cache();
     }
 }
 
@@ -2836,7 +2883,47 @@ fn classify_kugou_resolve_failure(response: &Value) -> CatalogError {
     if let Err(error) = classify_business_response(response) {
         return error;
     }
+    let fail_process = kugou_fail_process_markers(response, data);
+    if fail_process.iter().any(|marker| {
+        let normalized = marker.replace('-', "_");
+        normalized.contains("copyright")
+    }) {
+        return CatalogError::NoCopyright("Kugou track has no copyright".to_owned());
+    }
+    if fail_process
+        .iter()
+        .any(|marker| matches!(marker.as_str(), "pkg" | "buy"))
+    {
+        return CatalogError::VipRequired(
+            "Kugou track requires VIP membership or purchase".to_owned(),
+        );
+    }
     CatalogError::Unavailable("Kugou returned no playable stream".to_owned())
+}
+
+fn kugou_fail_process_markers(response: &Value, data: &Value) -> Vec<String> {
+    let mut markers = Vec::new();
+    for source in [data, response] {
+        match source.get("fail_process") {
+            Some(Value::Array(items)) => {
+                markers.extend(
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|item| item.trim().to_ascii_lowercase()),
+                );
+            }
+            Some(Value::String(text)) => {
+                markers.extend(
+                    text.split([',', ' ', ';'])
+                        .map(|item| item.trim().to_ascii_lowercase())
+                        .filter(|item| !item.is_empty()),
+                );
+            }
+            _ => {}
+        }
+    }
+    markers
 }
 
 /// Web songinfo 可能以 HTTP 200 JSON 返回 SSA 挑战。交由 WebView2 辅助程序完成验证，
@@ -2848,18 +2935,34 @@ fn is_web_challenge_response(response: &Value) -> bool {
             .into_iter()
             .find_map(|field| value.get(field).and_then(value_i64))
     });
-    let eventid = [response, data].into_iter().find_map(|value| {
-        ["eventid", "eventId", "ssaCode", "ssa_code"]
-            .into_iter()
-            .find_map(|field| value.get(field).and_then(Value::as_str))
-    });
+    let challenge_marker = [response, data].into_iter().any(has_web_challenge_marker);
     match code {
         // 本次请求需要验证：交回 WebView2 真实浏览器上下文完成。
         Some(20028) => true,
-        // 30020 只在带 eventid 时代表挑战，否则是 Web 令牌过期。
-        Some(30020) => eventid.is_some_and(|value| !value.is_empty()),
+        // 30020 只在带挑战标记时代表挑战，否则是 Web 令牌过期。
+        Some(30020) => challenge_marker,
         _ => false,
     }
+}
+
+fn has_web_challenge_marker(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.iter().any(|(key, value)| {
+        let normalized = key.trim().to_ascii_lowercase().replace('_', "-");
+        if !matches!(
+            normalized.as_str(),
+            "eventid" | "ssa-code" | "ssa-hmid" | "ssacode" | "ssahmid"
+        ) {
+            return false;
+        }
+        match value {
+            Value::String(text) => !text.trim().is_empty(),
+            Value::Number(_) | Value::Bool(_) => true,
+            _ => false,
+        }
+    })
 }
 
 fn extract_stream_url(response: &Value) -> Option<&str> {
@@ -3473,6 +3576,11 @@ fn validate_web_credential_response(response: &Value) -> Result<(), CatalogError
             "Kugou Web credential validation response is not an object".to_owned(),
         ));
     }
+    if is_web_challenge_response(response) {
+        return Err(CatalogError::VerificationRequired(
+            "Kugou Web request requires human verification".to_owned(),
+        ));
+    }
     if kugou_web_credential_is_rejected(response) {
         return Err(CatalogError::CredentialRejected(format!(
             "Kugou Web credential was rejected (code={})",
@@ -3654,17 +3762,28 @@ fn kugou_youth_error_message(code: Option<i64>) -> Option<&'static str> {
 /// 登录问题还是资格问题。
 fn parse_listen_report(value: &Value, default_message: &str) -> KugouListenReport {
     let data = response_data(value);
-    let code = value
+    let status = [value, data]
+        .into_iter()
+        .find_map(|candidate| candidate.get("status").and_then(value_i64));
+    let explicit_error_code = [value, data].into_iter().find_map(|candidate| {
+        ["errcode", "err_code", "error_code", "errorCode"]
+            .iter()
+            .find_map(|field| candidate.get(*field).and_then(value_i64))
+    });
+    let response_code = value
         .get("code")
-        .and_then(value_u64)
-        .or_else(|| data.get("code").and_then(value_u64));
-    let error_code = kugou_business_error_code(value);
+        .and_then(value_i64)
+        .or_else(|| data.get("code").and_then(value_i64));
+    let failed = status == Some(0) || explicit_error_code.is_some_and(|code| code != 0);
+    let accepted = !failed && (status == Some(1) || response_code == Some(0));
+    let error_code = explicit_error_code
+        .filter(|code| *code != 0)
+        .or_else(|| response_code.filter(|code| *code != 0));
     let vip_days = data
         .get("vip_days")
         .or_else(|| data.get("vipDays"))
         .and_then(value_u64)
         .unwrap_or(0) as u32;
-    let accepted = code == Some(0) && error_code.is_none();
     let message = if accepted {
         value
             .get("message")
@@ -4042,12 +4161,12 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        KugouAdPlayReportBody, classify_business_response, classify_kugou_resolve_failure,
+        KugouListenReport, classify_business_response, classify_kugou_resolve_failure,
         decode_lrc_content, ensure_kugou_verification_window, extract_stream_url,
         is_web_challenge_response, kugou_android_signature, kugou_calculate_mid,
         kugou_lite_sign_key, kugou_normalize_guid, kugou_verification_lock,
-        load_legacy_device_identity, parse_kugou_datetime_ms, parse_search_candidates,
-        resolver_parts, serialize_kugou_body, validate_web_credential_response,
+        load_legacy_device_identity, parse_kugou_datetime_ms, parse_listen_report,
+        parse_search_candidates, resolver_parts, validate_web_credential_response,
     };
     use crate::catalog::CatalogError;
     use crate::credentials::ProviderCredential;
@@ -4134,15 +4253,156 @@ mod tests {
     }
 
     #[test]
-    fn signed_post_bodies_keep_upstream_json_property_order() {
+    fn claim_vip_request_uses_daily_claim_endpoint_with_utc8_date() {
+        let client = reqwest::Client::builder()
+            .http1_only()
+            .build()
+            .expect("client");
+        let credential = ProviderCredential::Kugou {
+            token: "web-token".to_owned(),
+            userid: "123".to_owned(),
+            dfid: "web-dfid".to_owned(),
+            cookies: BTreeMap::from([
+                ("KUGOU_API_DFID".to_owned(), "lite-dfid".to_owned()),
+                ("KUGOU_API_MID".to_owned(), "987654321".to_owned()),
+                ("KUGOU_API_TOKEN".to_owned(), "lite-token".to_owned()),
+            ]),
+        };
+        let query = super::KugouAdapter::claim_vip_query(1_709_136_000);
+        let query_map = query.iter().cloned().collect::<BTreeMap<_, _>>();
         assert_eq!(
-            serialize_kugou_body(&KugouAdPlayReportBody {
-                ad_id: 12_307_537_187,
-                play_end: 1_700_000_030_000,
-                play_start: 1_700_000_000_000,
-            })
-            .unwrap(),
-            "{\"ad_id\":12307537187,\"play_end\":1700000030000,\"play_start\":1700000000000}"
+            query_map.get("source_id").map(String::as_str),
+            Some("90139")
+        );
+        assert_eq!(
+            query_map.get("receive_day").map(String::as_str),
+            Some("2024-02-29")
+        );
+
+        let request = super::KugouAdapter::claim_vip_request(&client, &credential, query)
+            .expect("request")
+            .build()
+            .expect("built request");
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().host_str(), Some("gateway.kugou.com"));
+        assert_eq!(
+            request.url().path(),
+            "/youth/v1/recharge/receive_vip_listen_song"
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert!(!request.headers().contains_key(reqwest::header::COOKIE));
+        assert!(request.body().is_none());
+
+        let params = request
+            .url()
+            .query_pairs()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(params.get("source_id").map(String::as_str), Some("90139"));
+        assert_eq!(
+            params.get("receive_day").map(String::as_str),
+            Some("2024-02-29")
+        );
+        assert_eq!(params.get("appid").map(String::as_str), Some("3116"));
+        assert_eq!(params.get("clientver").map(String::as_str), Some("11440"));
+        assert_eq!(params.get("dfid").map(String::as_str), Some("lite-dfid"));
+        assert_eq!(params.get("mid").map(String::as_str), Some("987654321"));
+        assert_eq!(params.get("token").map(String::as_str), Some("lite-token"));
+        assert_eq!(params.get("userid").map(String::as_str), Some("123"));
+        let signature = params.get("signature").cloned().expect("signature");
+        let mut unsigned = params;
+        unsigned.remove("signature");
+        assert_eq!(signature, super::kugou_android_signature(&unsigned, ""));
+        assert_eq!(
+            super::URL_YOUTH_VIP_UPGRADE,
+            "https://gateway.kugou.com/youth/v1/listen_song/upgrade_vip_reward"
+        );
+    }
+
+    #[test]
+    fn listen_report_accepts_status_success_and_nested_code() {
+        let success = parse_listen_report(
+            &json!({
+                "status": 1,
+                "error_code": 0,
+                "data": {"vip_days": 1, "message": "领取成功"}
+            }),
+            "默认文案",
+        );
+        assert!(success.accepted);
+        assert_eq!(success.vip_days, 1);
+        assert_eq!(success.message, "领取成功");
+
+        let nested = parse_listen_report(
+            &json!({
+                "data": {"code": 0, "vipDays": 30, "message": "领取成功"}
+            }),
+            "默认文案",
+        );
+        assert!(nested.accepted);
+        assert_eq!(nested.vip_days, 30);
+        assert_eq!(nested.message, "领取成功");
+
+        let rejected = parse_listen_report(&json!({"status": 0, "error_code": 51002}), "默认文案");
+        assert!(!rejected.accepted);
+        assert!(rejected.message.contains("51002"), "{}", rejected.message);
+
+        let error_with_success_status =
+            parse_listen_report(&json!({"status": 1, "error_code": 51002}), "默认文案");
+        assert!(!error_with_success_status.accepted);
+
+        let empty = parse_listen_report(&json!({}), "默认文案");
+        assert!(!empty.accepted);
+        assert_eq!(empty.message, "默认文案");
+    }
+
+    #[test]
+    fn accepted_listen_report_invalidates_account_cache() {
+        let adapter = super::KugouAdapter::new(
+            crate::credentials::CredentialStore::memory(),
+            std::time::Duration::from_secs(1),
+        )
+        .expect("adapter");
+        let before = adapter
+            .account_cache
+            .lock()
+            .expect("account cache")
+            .generation();
+
+        let rejected = adapter.finalize_listen_report(KugouListenReport {
+            accepted: false,
+            vip_days: 0,
+            message: "拒绝".to_owned(),
+        });
+        assert!(!rejected.accepted);
+        assert_eq!(
+            adapter
+                .account_cache
+                .lock()
+                .expect("account cache")
+                .generation(),
+            before
+        );
+
+        let accepted = adapter.finalize_listen_report(KugouListenReport {
+            accepted: true,
+            vip_days: 1,
+            message: "成功".to_owned(),
+        });
+        assert!(accepted.accepted);
+        assert_eq!(
+            adapter
+                .account_cache
+                .lock()
+                .expect("account cache")
+                .generation(),
+            before.wrapping_add(1)
         );
     }
 
@@ -4444,7 +4704,7 @@ mod tests {
         assert_eq!(value["area_code"], "1");
         assert_eq!(value["vip"], 6);
         assert_eq!(value["userid"], "123");
-        assert_eq!(value["resource"]["hash"], "abcdef");
+        assert_eq!(value["resource"]["hash"], "ABCDEF");
         assert_eq!(value["resource"]["album_audio_id"], "88");
         assert_eq!(value["resource"]["collect_list_id"], "3");
         assert_eq!(value["resource"]["type"], "audio");
@@ -4453,14 +4713,70 @@ mod tests {
         assert_eq!(value["tracker_param"]["pid"], "411");
         assert_eq!(
             value["tracker_param"]["key"],
-            super::kugou_stream_key("abcdef", "987654321", "123", 1005)
+            super::kugou_stream_key("ABCDEF", "987654321", "123", 1005)
         );
         // key 使用标准版 appid，与概念版取流 key 不同。
         assert_ne!(
             value["tracker_param"]["key"],
-            super::kugou_stream_key("abcdef", "987654321", "123", 3116)
+            super::kugou_stream_key("ABCDEF", "987654321", "123", 3116)
         );
-        assert!(super::URL_PRIV_SONG_STREAM.ends_with("/v6/priv_url"));
+        assert_eq!(
+            super::URL_PRIV_SONG_STREAM,
+            "https://gateway.kugou.com/v6/priv_url"
+        );
+        assert_eq!(super::KUGOU_PRIV_SONG_STREAM_ROUTER, "tracker.kugou.com");
+    }
+
+    #[test]
+    fn priv_url_request_uses_gateway_tracker_router_and_no_web_cookie() {
+        let client = reqwest::Client::builder()
+            .http1_only()
+            .build()
+            .expect("client");
+        let credential = ProviderCredential::Kugou {
+            token: "web-token".to_owned(),
+            userid: "123".to_owned(),
+            dfid: "web-dfid".to_owned(),
+            cookies: BTreeMap::from([
+                ("KUGOU_API_MID".to_owned(), "987654321".to_owned()),
+                ("KUGOU_API_DFID".to_owned(), "lite-dfid".to_owned()),
+                ("KUGOU_API_TOKEN".to_owned(), "lite-token".to_owned()),
+                ("mid".to_owned(), "web-mid".to_owned()),
+            ]),
+        };
+        let request =
+            super::KugouAdapter::priv_url_request(&client, &credential, "ABCDEF", "88", 123)
+                .expect("request")
+                .build()
+                .expect("built request");
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().host_str(), Some("gateway.kugou.com"));
+        assert_eq!(request.url().path(), "/v6/priv_url");
+        assert_eq!(
+            request
+                .headers()
+                .get("x-router")
+                .and_then(|value| value.to_str().ok()),
+            Some("tracker.kugou.com")
+        );
+        assert!(!request.headers().contains_key(reqwest::header::COOKIE));
+        let query = request
+            .url()
+            .query_pairs()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(query.get("appid").map(String::as_str), Some("3116"));
+        assert_eq!(query.get("clientver").map(String::as_str), Some("11440"));
+        assert_eq!(query.get("dfid").map(String::as_str), Some("lite-dfid"));
+        assert_eq!(query.get("mid").map(String::as_str), Some("987654321"));
+        assert_eq!(query.get("token").map(String::as_str), Some("lite-token"));
+        assert_eq!(query.get("userid").map(String::as_str), Some("123"));
+        let signature = query.get("signature").cloned().expect("signature");
+        let mut unsigned = query;
+        unsigned.remove("signature");
+        let body = super::KugouAdapter::priv_url_body(&credential, "ABCDEF", "88", 123)
+            .expect("priv url body");
+        assert_eq!(signature, super::kugou_android_signature(&unsigned, &body));
     }
 
     #[test]
@@ -4555,38 +4871,53 @@ mod tests {
     }
 
     #[test]
-    fn web_union_vip_params_keep_the_signed_web_session_shape() {
+    fn union_vip_params_use_android_lite_signature_and_no_web_cookie() {
         let credential = ProviderCredential::Kugou {
             token: "token-secret".to_owned(),
             userid: "123".to_owned(),
             dfid: "web-dfid-field".to_owned(),
             cookies: BTreeMap::from([
                 ("dfid".to_owned(), "web-dfid-cookie".to_owned()),
+                ("KUGOU_API_DFID".to_owned(), "lite-dfid".to_owned()),
+                ("KUGOU_API_MID".to_owned(), "987654321".to_owned()),
+                ("KUGOU_API_TOKEN".to_owned(), "lite-token".to_owned()),
                 ("mid".to_owned(), "web-mid".to_owned()),
             ]),
         };
 
-        let params = super::KugouAdapter::web_union_vip_params(&credential).unwrap();
-        assert_eq!(
-            params.get("token").map(String::as_str),
-            Some("token-secret")
-        );
+        let params = super::KugouAdapter::union_vip_params(&credential).unwrap();
+        assert_eq!(params.get("appid").map(String::as_str), Some("3116"));
+        assert_eq!(params.get("clientver").map(String::as_str), Some("11440"));
+        assert_eq!(params.get("token").map(String::as_str), Some("lite-token"));
         assert_eq!(params.get("userid").map(String::as_str), Some("123"));
-        assert_eq!(
-            params.get("dfid").map(String::as_str),
-            Some("web-dfid-cookie")
-        );
-        assert_eq!(params.get("mid").map(String::as_str), Some("web-mid"));
+        assert_eq!(params.get("dfid").map(String::as_str), Some("lite-dfid"));
+        assert_eq!(params.get("mid").map(String::as_str), Some("987654321"));
+        assert_eq!(params.get("uuid").map(String::as_str), Some("-"));
         assert_eq!(params.get("busi_type").map(String::as_str), Some("concept"));
         assert_eq!(
             params.get("opt_product_types").map(String::as_str),
             Some("dvip,qvip")
         );
         assert_eq!(params.get("product_type").map(String::as_str), Some("svip"));
+        assert!(!params.contains_key("srcappid"));
+        assert!(!params.contains_key("platid"));
 
         let mut unsigned = params.clone();
-        let signature = unsigned.remove("signature").expect("Web signature");
-        assert_eq!(signature, super::kugou_web_signature(&unsigned));
+        let signature = unsigned.remove("signature").expect("Android signature");
+        assert_eq!(signature, super::kugou_android_signature(&unsigned, ""));
+
+        let client = reqwest::Client::builder()
+            .http1_only()
+            .build()
+            .expect("client");
+        let request = super::KugouAdapter::union_vip_request(&client, &credential)
+            .expect("request")
+            .build()
+            .expect("built request");
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(request.url().host_str(), Some("kugouvip.kugou.com"));
+        assert_eq!(request.url().path(), "/v1/get_union_vip");
+        assert!(!request.headers().contains_key(reqwest::header::COOKIE));
     }
 
     #[test]
@@ -4638,6 +4969,22 @@ mod tests {
             })),
             Err(CatalogError::CredentialRejected(_))
         ));
+        assert!(matches!(
+            validate_web_credential_response(&json!({
+                "status": 0,
+                "err_code": 30020,
+                "data": {"SSA-CODE": "challenge-id", "SSA-HMID": "hmid"}
+            })),
+            Err(CatalogError::VerificationRequired(_))
+        ));
+        assert!(matches!(
+            validate_web_credential_response(&json!({
+                "status": 0,
+                "err_code": 30020,
+                "data": {"SSA-HMID": "hmid"}
+            })),
+            Err(CatalogError::VerificationRequired(_))
+        ));
     }
 
     #[test]
@@ -4645,6 +4992,14 @@ mod tests {
         assert!(is_web_challenge_response(&json!({
             "err_code": 30020,
             "data": {"eventid": "challenge-id"}
+        })));
+        assert!(is_web_challenge_response(&json!({
+            "err_code": 30020,
+            "data": {"SSA-CODE": "challenge-id", "SSA-HMID": "hmid"}
+        })));
+        assert!(is_web_challenge_response(&json!({
+            "err_code": 30020,
+            "data": {"ssa_hmid": "hmid"}
         })));
         assert!(is_web_challenge_response(&json!({
             "data": {"error_code": 20028, "ssaCode": "challenge-id"}
@@ -4780,6 +5135,49 @@ mod tests {
         ));
         assert!(matches!(
             classify_kugou_resolve_failure(&json!({"data": {}})),
+            CatalogError::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_kugou_resolve_failure(&json!({
+                "status": 2,
+                "priv_status": 0,
+                "fail_process": ["pkg", "buy"]
+            })),
+            CatalogError::VipRequired(_)
+        ));
+        assert!(matches!(
+            classify_kugou_resolve_failure(&json!({
+                "status": 1,
+                "error_code": 0,
+                "data": {
+                    "status": 2,
+                    "priv_status": 0,
+                    "fail_process": ["pkg", "buy"]
+                }
+            })),
+            CatalogError::VipRequired(_)
+        ));
+        assert!(matches!(
+            classify_kugou_resolve_failure(&json!({
+                "status": 2,
+                "priv_status": 0,
+                "fail_process": ["no_copyright"]
+            })),
+            CatalogError::NoCopyright(_)
+        ));
+        assert!(matches!(
+            classify_kugou_resolve_failure(&json!({
+                "status": 2,
+                "priv_status": 0,
+                "fail_process": ["copyright"]
+            })),
+            CatalogError::NoCopyright(_)
+        ));
+        assert!(matches!(
+            classify_kugou_resolve_failure(&json!({
+                "status": 2,
+                "priv_status": 0
+            })),
             CatalogError::Unavailable(_)
         ));
     }
@@ -4938,6 +5336,39 @@ mod tests {
             "busi_vip": []
         }));
         assert_eq!(empty_busi_vip.active, Some(true));
+    }
+
+    #[test]
+    fn union_vip_status_reads_android_lite_envelope_fixture() {
+        let response = json!({
+            "status": 1,
+            "error_code": 0,
+            "data": {
+                "is_vip": 0,
+                "vip_type": 0,
+                "busi_vip": [
+                    {
+                        "is_vip": 1,
+                        "is_paid_vip": 0,
+                        "product_type": "svip",
+                        "vip_end_time": "2026-09-12 02:08:52"
+                    },
+                    {
+                        "is_vip": 0,
+                        "product_type": "tvip",
+                        "vip_end_time": ""
+                    }
+                ]
+            }
+        });
+        let status = super::KugouAdapter::union_vip_status(super::response_data(&response));
+
+        assert_eq!(status.active, Some(true));
+        assert_eq!(status.product_type.as_deref(), Some("svip"));
+        assert_eq!(
+            status.expire_at_ms,
+            Some(parse_kugou_datetime_ms("2026-09-12 02:08:52").unwrap())
+        );
     }
 
     #[test]

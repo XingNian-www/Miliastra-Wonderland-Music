@@ -26,6 +26,7 @@ use crate::lyrics::{TimedLyrics, parse_lrc_pair};
 use crate::model::{PlayableTrack, TrackKey, TrackMetadata, TrackRef};
 
 const SEARCH_URL: &str = "https://music.163.com/api/search/get";
+const SONG_DETAIL_URL: &str = "https://music.163.com/api/v3/song/detail";
 const PROVIDER: &str = "netease";
 // 解析链路升级到 v1（level 制），参考 NeteaseCloudMusicApiEnhanced/api-enhanced
 // main 分支 module/song_url_v1.js：不再用 br，改用 level + encodeType。
@@ -157,6 +158,8 @@ pub struct NeteaseAdapter {
     client: Client,
     credentials: CredentialStore,
     search_url: Url,
+    song_detail_url: Url,
+    source_timeout: Duration,
     media_url_v1: Url,
     media_url_v0: Url,
     lyrics_url: Url,
@@ -183,6 +186,9 @@ impl NeteaseAdapter {
             credentials,
             search_url: Url::parse(SEARCH_URL)
                 .map_err(|error| CatalogError::InvalidResponse(error.to_string()))?,
+            song_detail_url: Url::parse(SONG_DETAIL_URL)
+                .map_err(|error| CatalogError::InvalidResponse(error.to_string()))?,
+            source_timeout: timeout,
             media_url_v1: Url::parse(MEDIA_URL_V1)
                 .map_err(|error| CatalogError::InvalidResponse(error.to_string()))?,
             media_url_v0: Url::parse(MEDIA_URL_V0)
@@ -286,42 +292,50 @@ impl NeteaseAdapter {
         })
     }
 
+    async fn song_details(
+        &self,
+        batch: &[String],
+        credential: Option<&ProviderCredential>,
+    ) -> Result<Value, CatalogError> {
+        let encoded = serde_json::to_string(
+            &batch
+                .iter()
+                .map(|id| serde_json::json!({"id": id}))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|_| CatalogError::InvalidResponse("网易云曲目标识编码失败".to_owned()))?;
+        let mut request = self
+            .client
+            .post(self.song_detail_url.clone())
+            .header("Referer", "https://music.163.com/")
+            .header("User-Agent", "Mozilla/5.0")
+            .form(&[("c", encoded.as_str()), ("csrf_token", "")]);
+        if let Some(credential) = credential {
+            request = request.header("Cookie", cookie_header(credential.cookies()));
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| CatalogError::Transient("网易云曲目详情读取失败".to_owned()))?;
+        if !response.status().is_success() {
+            return Err(CatalogError::Transient("网易云曲目详情读取失败".to_owned()));
+        }
+        let response = response_json(response, "网易云").await?;
+        if response.get("code").and_then(Value::as_i64) != Some(200) {
+            return Err(CatalogError::Unavailable("网易云曲目详情不可用".to_owned()));
+        }
+        Ok(response)
+    }
+
     async fn netease_playlist_tracks(
         &self,
         ids: &[String],
     ) -> Result<Vec<PlayableTrack>, CatalogError> {
-        let endpoint = Url::parse("https://music.163.com/api/v3/song/detail")
-            .map_err(|_| CatalogError::InvalidResponse("网易云曲目接口地址无效".to_owned()))?;
         let mut tracks = Vec::with_capacity(ids.len());
         let batch_count = ids.len().div_ceil(300);
         for (batch_index, batch) in ids.chunks(300).enumerate() {
-            let encoded = serde_json::to_string(
-                &batch
-                    .iter()
-                    .map(|id| serde_json::json!({"id": id}))
-                    .collect::<Vec<_>>(),
-            )
-            .map_err(|_| CatalogError::InvalidResponse("网易云曲目标识编码失败".to_owned()))?;
-            let mut request = self
-                .client
-                .post(endpoint.clone())
-                .header("Referer", "https://music.163.com/")
-                .header("User-Agent", "Mozilla/5.0")
-                .form(&[("c", encoded.as_str()), ("csrf_token", "")]);
-            if let Ok(Some(credential)) = self.credentials.get(PROVIDER) {
-                request = request.header("Cookie", cookie_header(credential.cookies()));
-            }
-            let response = request
-                .send()
-                .await
-                .map_err(|_| CatalogError::Transient("网易云曲目详情读取失败".to_owned()))?;
-            if !response.status().is_success() {
-                return Err(CatalogError::Transient("网易云曲目详情读取失败".to_owned()));
-            }
-            let response = response_json(response, "网易云").await?;
-            if response.get("code").and_then(Value::as_i64) != Some(200) {
-                return Err(CatalogError::Unavailable("网易云曲目详情不可用".to_owned()));
-            }
+            let credential = self.credentials.get(PROVIDER).ok().flatten();
+            let response = self.song_details(batch, credential.as_ref()).await?;
             let songs = response
                 .get("songs")
                 .and_then(Value::as_array)
@@ -375,7 +389,7 @@ impl NeteaseAdapter {
             .ok_or_else(|| CatalogError::AuthRequired("NetEase credential_required".to_owned()))
     }
 
-    async fn search_json_with_credential(
+    async fn search_json(
         &self,
         credential: &ProviderCredential,
         keyword: &str,
@@ -401,12 +415,6 @@ impl NeteaseAdapter {
             .json::<Value>()
             .await
             .map_err(|error| CatalogError::InvalidResponse(error.to_string()))
-    }
-
-    async fn search_json(&self, keyword: &str, limit: usize) -> Result<Value, CatalogError> {
-        let credential = self.credential()?;
-        self.search_json_with_credential(&credential, keyword, limit)
-            .await
     }
 
     async fn resolve_json(&self, id: &str) -> Result<Value, CatalogError> {
@@ -725,8 +733,36 @@ impl SourceAdapter for NeteaseAdapter {
         &self,
         spec: &SearchSpec,
     ) -> Result<Vec<ProviderSearchCandidate>, CatalogError> {
-        let response = self.search_json(spec.keyword.trim(), spec.limit).await?;
-        parse_search_candidates(&response)
+        let started = tokio::time::Instant::now();
+        // 搜索与详情共用同一账号快照，避免切换账号时混用权限。
+        let credential = self.credential()?;
+        let response = self
+            .search_json(&credential, spec.keyword.trim(), spec.limit)
+            .await?;
+        let songs = search_songs(&response)?;
+        let mut ids = Vec::new();
+        for song in songs {
+            if let Some(id) = ambiguous_search_id(song) {
+                let id = id.to_string();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        // 外层对整次搜索计时。可选的详情校验必须给原有候选留出返回时间。
+        let budget = self.source_timeout.saturating_sub(started.elapsed()) / 2;
+        let details = if ids.is_empty() || budget.is_zero() {
+            None
+        } else {
+            tokio::time::timeout(
+                budget.min(Duration::from_secs(3)),
+                self.song_details(&ids, Some(&credential)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        };
+        parse_search_candidates(songs, details.as_ref())
     }
 
     async fn resolve(
@@ -898,17 +934,96 @@ fn netease_media_url(response: &Value) -> Result<(Url, Option<u64>), CatalogErro
     Ok((url, item.get("expi").and_then(Value::as_u64)))
 }
 
-pub(crate) fn parse_search_candidates(
-    response: &Value,
-) -> Result<Vec<ProviderSearchCandidate>, CatalogError> {
+fn search_songs(response: &Value) -> Result<&[Value], CatalogError> {
     let songs = response
         .pointer("/result/songs")
         .and_then(Value::as_array)
         .ok_or_else(|| {
             CatalogError::InvalidResponse("NetEase search list is missing".to_owned())
         })?;
+    Ok(&songs[..songs.len().min(10)])
+}
+
+fn restricted_song(value: &Value) -> bool {
+    let trial = &value["freeTrialPrivilege"];
+    !value["freeTrialInfo"].is_null()
+        || (!trial.is_null() && !trial.is_object())
+        || ["resConsumable", "userConsumable"]
+            .iter()
+            .any(|field| trial.get(field).is_some_and(|v| v.as_bool() != Some(false)))
+        || [
+            "listenType",
+            "cannotListenReason",
+            "playReason",
+            "freeLimitTagType",
+        ]
+        .iter()
+        .any(|field| !trial[field].is_null())
+        || !value["noCopyrightRcmd"].is_null()
+        || value.get("payed").is_some_and(|v| as_i64(v) != Some(0))
+        || value
+            .get("playMaxbr")
+            .is_some_and(|v| !matches!(as_i64(v), Some(1..)))
+}
+
+// 旧搜索的 -1 可能与详情权限不一致，其他负状态及明确限制仍然不可用。
+fn ambiguous_search_id(raw: &Value) -> Option<i64> {
+    let privilege = &raw["privilege"];
+    let fee = raw.get("fee").and_then(as_i64)?;
+    if raw.get("status").and_then(as_i64) != Some(-1)
+        || !matches!(fee, 0 | 1 | 8)
+        || restricted_song(raw)
+        || (!privilege.is_null() && !privilege.is_object())
+        || privilege.get("fee").is_some_and(|v| as_i64(v) != Some(fee))
+        || restricted_song(privilege)
+        || privilege.get("st").is_some_and(|v| as_i64(v) != Some(0))
+        || privilege
+            .get("pl")
+            .is_some_and(|v| !matches!(as_i64(v), Some(1..)))
+        || privilege.get("cp").is_some_and(|v| as_i64(v) != Some(1))
+    {
+        return None;
+    }
+    raw.get("id").and_then(as_i64).filter(|id| *id > 0)
+}
+
+fn unique_detail(rows: &Value, id: i64) -> Option<&Value> {
+    let mut matching = rows
+        .as_array()?
+        .iter()
+        .filter(|row| row.get("id").and_then(as_i64) == Some(id));
+    let row = matching.next()?;
+    matching.next().is_none().then_some(row)
+}
+
+fn confirmed_eligibility(raw: &Value, details: &Value) -> Option<PlaybackEligibility> {
+    let id = ambiguous_search_id(raw)?;
+    let song = unique_detail(details.get("songs")?, id)?;
+    let rights = unique_detail(details.get("privileges")?, id)?;
+    let fee = raw.get("fee").and_then(as_i64)?;
+    // songs[].st 也可能是 -1，播放权限以同 ID 的 privileges 为准。
+    if rights.get("st").and_then(as_i64)? != 0
+        || rights.get("pl").and_then(as_i64)? <= 0
+        || rights.get("cp").and_then(as_i64)? != 1
+        || [song, rights].iter().any(|row| {
+            restricted_song(row) || row.get("fee").is_some_and(|v| as_i64(v) != Some(fee))
+        })
+    {
+        return None;
+    }
+    Some(if fee == 1 {
+        PlaybackEligibility::VipRequired
+    } else {
+        PlaybackEligibility::Eligible
+    })
+}
+
+fn parse_search_candidates(
+    songs: &[Value],
+    details: Option<&Value>,
+) -> Result<Vec<ProviderSearchCandidate>, CatalogError> {
     let mut candidates = Vec::new();
-    for raw in songs.iter().take(10) {
+    for raw in songs {
         let Some(id) = raw.get("id").and_then(as_i64).filter(|id| *id > 0) else {
             continue;
         };
@@ -949,9 +1064,12 @@ pub(crate) fn parse_search_candidates(
             album,
             duration_ms,
         };
-        let eligibility = netease_eligibility(raw);
+        let mut eligibility = netease_eligibility(raw);
         if eligibility == PlaybackEligibility::Ineligible {
-            continue;
+            let Some(confirmed) = details.and_then(|d| confirmed_eligibility(raw, d)) else {
+                continue;
+            };
+            eligibility = confirmed;
         }
         candidates.push(ProviderSearchCandidate { song, eligibility });
         if candidates.len() == 5 {
@@ -1059,13 +1177,13 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        NeteaseAdapter, netease_eligibility, netease_media_url, netease_resolver_id,
-        parse_search_candidates,
+        NeteaseAdapter, confirmed_eligibility, netease_eligibility, netease_media_url,
+        netease_resolver_id, parse_search_candidates, search_songs,
     };
     use crate::catalog::SourceAdapter;
     use crate::catalog::{CatalogError, PlaybackEligibility};
     use crate::credentials::{CredentialStore, ProviderCredential};
-    use crate::domain::{ResolverLocator, SongKey};
+    use crate::domain::{ResolverLocator, SearchSpec, SongKey};
     use serde_json::json;
     use url::Url;
 
@@ -1111,10 +1229,18 @@ mod tests {
     /// 顺序响应多个连接的测试服务器：每个连接按序消费一条 (状态码, body)，
     /// 同时把原始请求文本发回 channel 供断言。
     fn sequence_server(responses: Vec<(u16, String)>) -> (String, mpsc::Receiver<String>) {
+        sequence_server_with_hook(responses, || {})
+    }
+
+    fn sequence_server_with_hook(
+        responses: Vec<(u16, String)>,
+        before_first_response: impl FnOnce() + Send + 'static,
+    ) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
+            let mut hook = Some(before_first_response);
             for (status, body) in responses {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
@@ -1125,6 +1251,9 @@ mod tests {
                 sender
                     .send(String::from_utf8_lossy(&request[..size]).into_owned())
                     .unwrap();
+                if let Some(hook) = hook.take() {
+                    hook();
+                }
                 let reason = if status == 200 { "OK" } else { "Error" };
                 let response = format!(
                     "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1231,21 +1360,199 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        let parsed = parse_search_candidates(&json!({"result":{"songs":songs}})).unwrap();
+        let parsed = parse_search_candidates(&songs, None).unwrap();
         assert_eq!(parsed.len(), 5);
     }
 
     #[test]
     fn netease_search_accepts_numeric_string_ids_without_refill_requests() {
-        let parsed = parse_search_candidates(&json!({"result":{"songs":[{
+        let response = json!({"result":{"songs":[{
             "id":"42", "name":"Song", "artists":[], "fee":"0",
             "status":"0", "copyrightId":"5003"
-        }]}}))
-        .unwrap();
+        }]}});
+        let parsed = parse_search_candidates(search_songs(&response).unwrap(), None).unwrap();
 
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].song.key.id, "42");
         assert_eq!(parsed[0].eligibility, PlaybackEligibility::Eligible);
+    }
+
+    fn search_fixture(base: &str) -> (NeteaseAdapter, SearchSpec) {
+        let mut adapter = NeteaseAdapter::new(credentials(), Duration::from_secs(3)).unwrap();
+        adapter.search_url = Url::parse(&format!("{base}/search")).unwrap();
+        adapter.song_detail_url = Url::parse(&format!("{base}/detail")).unwrap();
+        let spec = SearchSpec {
+            keyword: "DummyTitle-XX Example".into(),
+            sources: vec![],
+            limit: 10,
+        };
+        (adapter, spec)
+    }
+
+    #[tokio::test]
+    async fn netease_search_keeps_account_snapshot_for_vip_batch_and_matches_collaboration() {
+        let songs = (1..=10)
+            .map(|id| {
+                json!({
+                    "id":id, "name":"DummyTitle", "status":-1, "privilege":null,
+                    "fee":if id == 1 {8} else {1},
+                    "artists":[{"name":"OtherArtist"},{"name":"XX Example"}]
+                })
+            })
+            .collect::<Vec<_>>();
+        let details = json!({"code":200,
+        "songs":[{"id":1,"fee":8,"st":-1},{"id":2,"fee":1},{"id":3,"fee":1}],
+        "privileges":[
+            {"id":2,"fee":1,"st":0,"pl":0,"cp":0},
+            {"id":"1","fee":8,"st":0,"pl":320000,"cp":1,"payed":0,
+             "playMaxbr":999000,"flag":5,"freeTrialPrivilege":{
+                "resConsumable":false,"userConsumable":false,"listenType":null,
+                "cannotListenReason":null,"playReason":null,"freeLimitTagType":null}},
+            {"id":3,"fee":1,"st":0,"pl":128000,"cp":1}
+        ]});
+        let store = credentials();
+        let switched = store.clone();
+        let (base, requests) = sequence_server_with_hook(
+            vec![
+                (200, json!({"result":{"songs":songs}}).to_string()),
+                (200, details.to_string()),
+            ],
+            move || {
+                switched
+                    .save(
+                        "netease",
+                        ProviderCredential::Netease {
+                            cookies: BTreeMap::from([(
+                                "MUSIC_U".into(),
+                                "dummy-other-account".into(),
+                            )]),
+                        },
+                    )
+                    .unwrap();
+            },
+        );
+        let (mut adapter, spec) = search_fixture(&base);
+        adapter.credentials = store;
+        let candidates = adapter.search(&spec).await.unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].song.key.id, "1");
+        assert_eq!(candidates[0].eligibility, PlaybackEligibility::Eligible);
+        let song = &candidates[0].song;
+        assert_eq!(
+            crate::keyword_match_score(&spec.keyword, &song.title, &song.artists),
+            0.6
+        );
+        assert_eq!(candidates[1].song.key.id, "3");
+        assert_eq!(candidates[1].eligibility, PlaybackEligibility::VipRequired);
+        let search = requests.recv().unwrap();
+        assert!(search.starts_with("GET /search?"));
+        let request = requests.recv().unwrap();
+        assert!(request.starts_with("POST /detail "));
+        for http in [&search, &request] {
+            assert!(
+                http.lines()
+                    .any(|line| line.eq_ignore_ascii_case("cookie: MUSIC_U=secret"))
+            );
+            assert!(!http.contains("dummy-other-account"));
+        }
+        let body = request.split_once("\r\n\r\n").unwrap().1;
+        let form = url::form_urlencoded::parse(body.as_bytes()).collect::<BTreeMap<_, _>>();
+        let ids: Vec<serde_json::Value> = serde_json::from_str(&form["c"]).unwrap();
+        assert_eq!(
+            ids,
+            (1..=10)
+                .map(|id| json!({"id":id.to_string()}))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn netease_search_still_requires_credentials() {
+        let (mut adapter, spec) = search_fixture("http://127.0.0.1:0");
+        adapter.credentials = CredentialStore::memory();
+        assert!(matches!(
+            adapter.search(&spec).await,
+            Err(CatalogError::AuthRequired(_))
+        ));
+    }
+
+    #[test]
+    fn netease_recovery_requires_unique_matching_unrestricted_rights() {
+        let raw = json!({"id":"42","status":"-1","fee":8});
+        let details = json!({"songs":[{"id":42,"fee":8}],
+            "privileges":[{"id":42,"st":0,"pl":320000,"cp":1,"fee":8}]});
+        assert_eq!(
+            confirmed_eligibility(&raw, &details),
+            Some(PlaybackEligibility::Eligible)
+        );
+        for patch in [
+            json!({"status":-2}),
+            json!({"fee":4}),
+            json!({"privilege":{"st":-1}}),
+            json!({"privilege":{"pl":0}}),
+            json!({"privilege":{"cp":0}}),
+            json!({"privilege":{"fee":4}}),
+            json!({"privilege":{"payed":1}}),
+            json!({"privilege":{"playMaxbr":0}}),
+            json!({"freeTrialInfo":{}}),
+            json!({"freeTrialPrivilege":{"listenType":1}}),
+            json!({"noCopyrightRcmd":{"type":1}}),
+        ] {
+            let mut restricted = raw.clone();
+            restricted
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            assert_eq!(
+                confirmed_eligibility(&restricted, &details),
+                None,
+                "{patch}"
+            );
+        }
+        for (path, value) in [
+            ("/songs/0/id", json!(43)),
+            ("/songs/0/fee", json!(4)),
+            ("/privileges/0/id", json!(43)),
+            ("/privileges/0/fee", json!(1)),
+            ("/privileges/0/st", json!(-1)),
+            ("/privileges/0/pl", json!(0)),
+            ("/privileges/0/cp", json!(0)),
+            ("/privileges/0/cp", json!(null)),
+        ] {
+            let mut invalid = details.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert_eq!(confirmed_eligibility(&raw, &invalid), None, "{path}");
+        }
+        let mut trial = details.clone();
+        trial["privileges"][0]["freeTrialPrivilege"] = json!({"resConsumable":true});
+        assert_eq!(confirmed_eligibility(&raw, &trial), None);
+        let mut duplicate = details.clone();
+        duplicate["privileges"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":42,"st":-1}));
+        assert_eq!(confirmed_eligibility(&raw, &duplicate), None);
+    }
+
+    #[tokio::test]
+    async fn netease_detail_failure_preserves_normal_search_candidates() {
+        let response = json!({"result":{"songs":[
+            {"id":1,"name":"DummyTitle","status":-1,"fee":8},
+            {"id":2,"name":"OtherTitle","status":0,"fee":1}
+        ]}});
+        for failure in [
+            (503, String::new()),
+            (200, "invalid".into()),
+            (200, json!({"code":403}).to_string()),
+        ] {
+            let (base, requests) = sequence_server(vec![(200, response.to_string()), failure]);
+            let (adapter, spec) = search_fixture(&base);
+            let candidates = adapter.search(&spec).await.unwrap();
+            assert_eq!(requests.try_iter().count(), 2);
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].song.key.id, "2");
+            assert_eq!(candidates[0].eligibility, PlaybackEligibility::VipRequired);
+        }
     }
 
     #[tokio::test]

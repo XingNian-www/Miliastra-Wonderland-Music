@@ -2417,6 +2417,7 @@ mod tests {
             generation: 1,
         };
         let mut state = active_state(session, EngineState::Playing);
+        state.playback_committed = true;
         let output = output();
         output.audio.activate(1, false);
         state.active_worker = Some(ActiveWorker {
@@ -2447,6 +2448,7 @@ mod tests {
 
         assert_eq!(state.snapshot.state, EngineState::Failed);
         assert_eq!(state.snapshot.position_seconds, Some(42.5));
+        assert!(state.snapshot.failure.as_ref().unwrap().retryable);
         assert_eq!(output.audio.active_attempt.load(Ordering::Acquire), 0);
         assert!(
             output
@@ -2456,6 +2458,21 @@ mod tests {
                 .unwrap_or_else(|error| error.into_inner())
                 .is_empty()
         );
+        handle_command(
+            EngineCommand::RefreshStream {
+                session_id: session.session_id,
+                generation: session.generation,
+                stream: stream(),
+            },
+            &mut state,
+            &snapshots,
+            &output,
+            &events,
+        )
+        .unwrap();
+        assert_eq!(state.snapshot.state, EngineState::Loading);
+        assert_eq!(state.snapshot.position_seconds, Some(42.5));
+        assert_eq!(state.pending_launch.unwrap().seek_seconds, Some(42.5));
     }
 
     #[tokio::test]

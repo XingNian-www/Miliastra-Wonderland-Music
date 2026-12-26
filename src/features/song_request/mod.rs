@@ -1,24 +1,24 @@
 mod ai;
 mod application;
 mod commands;
+pub(crate) mod plain;
 mod review;
 mod search;
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use self::{
+    ai::{AiCandidatePickResult, AiClient, SongAiConfig},
+    application::{
+        ResolvedSongRequest, SongRequestApplication, SongRequestContext, SongRequestDecision,
+        SongRequestPort, SongSearchFailure,
+    },
+    commands::{command_specs, permission_id_for_command_name, platform_sources},
+    review::{SongReviewCandidate, SongReviewClient, SongReviewConfig, SongReviewDecision},
+};
 use crate::features::chat_text::{CommandSyntax, command_identity};
 use crate::features::command::{
     CommandAuthority, CommandEnvelope, CommandPrefix, FeatureCommandMatch,
-};
-pub(crate) use commands::{command_specs, permission_id_for_command_name, platform_sources};
-
-pub(crate) use ai::{AiCandidatePickResult, AiClient, SongAiConfig};
-pub(crate) use application::{
-    ResolvedSongRequest, SongRequestApplication, SongRequestContext, SongRequestDecision,
-    SongRequestPort, SongSearchFailure,
-};
-pub(crate) use review::{
-    SongReviewCandidate, SongReviewClient, SongReviewConfig, SongReviewDecision,
 };
 pub use search::{CandidateEligibility, PickedCandidate, SearchCandidate};
 

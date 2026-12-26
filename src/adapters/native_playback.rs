@@ -2,17 +2,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use miliastra_playback::{
-    EndBehavior, EndCause, EngineState, PlaybackEligibility, PlaybackError, PlaybackHandle,
-    ProviderId, SearchCandidate, SearchQuery,
+    EndBehavior, EndCause, EngineState, PlaybackError, PlaybackHandle, ProviderId, SearchCandidate,
+    SearchQuery,
 };
 
 use crate::features::song_request::PickedCandidate;
+use crate::features::song_request::plain::{format_candidates, pick_playable_candidate};
 use crate::runtime::player::{PlayerRuntimeMetadata, RawPlayerSample, TransportState};
 use crate::runtime::player_io::{
     ControlDispatch, ControlDispatchOutcome, PlayerControl, PlayerControlPort,
     PlayerObservationPort, PlayerObservationReadError, PlayerSearchError, PlayerSearchPort,
 };
 
+mod search;
 mod volume_smoother;
 
 use self::volume_smoother::VolumeSmoother;
@@ -268,71 +270,10 @@ impl PlayerSearchPort for NativePlaybackAdapter {
         keyword: &str,
         source: &str,
     ) -> Result<Option<PickedCandidate>, PlayerSearchError> {
-        let candidates = self.search_candidates(keyword, source)?;
-        Ok(pick_playable_candidate(keyword, candidates))
+        search::search_and_pick(keyword, source, |query| {
+            self.search_candidates(query, source)
+        })
     }
-}
-
-fn pick_playable_candidate(
-    keyword: &str,
-    candidates: Vec<SearchCandidate>,
-) -> Option<PickedCandidate> {
-    // 搜索已按账号凭据校准 VIP 状态，推荐和手选必须共享同一份可用候选。
-    let playable = candidates
-        .into_iter()
-        .filter(|candidate| {
-            matches!(
-                candidate.eligibility,
-                PlaybackEligibility::Eligible | PlaybackEligibility::Unknown
-            )
-        })
-        .collect::<Vec<_>>();
-    // 平台可能先返回推广、同一歌手的热门歌等。默认项必须有匹配证据；
-    // 保留候选原顺序，避免改变用户已看到的手选序号。
-    let keyword = keyword.trim();
-    let bvid = playable
-        .iter()
-        .any(|item| item.track_ref.key.provider == ProviderId::Bilibili)
-        .then(|| miliastra_playback::bilibili_normalize_bvid(keyword))
-        .flatten();
-    let candidate = playable
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            let key = &item.track_ref.key;
-            let metadata = &item.metadata;
-            let score = if keyword == key.id
-                || keyword == key.to_string()
-                || (key.provider == ProviderId::Bilibili
-                    && bvid.as_deref() == Some(key.id.as_str()))
-            {
-                2.0
-            } else {
-                let score = miliastra_playback::keyword_match_score(
-                    keyword,
-                    &metadata.title,
-                    &metadata.artists,
-                );
-                // 只匹配到歌手、没匹配到歌名时，不能随便播这位歌手的一首歌。
-                if miliastra_playback::keyword_match_score(keyword, &metadata.title, &[]) == 0.0
-                    && metadata.artists.iter().any(|artist| {
-                        miliastra_playback::keyword_match_score(keyword, artist, &[]) > 0.0
-                    })
-                {
-                    0.0
-                } else {
-                    score
-                }
-            };
-            (score > 0.0).then_some((score, std::cmp::Reverse(index), item))
-        })
-        .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))?
-        .2
-        .clone();
-    let formatted = format_candidates(&playable);
-    Some(PickedCandidate::with_snapshot(
-        candidate, playable, formatted,
-    ))
 }
 
 fn providers(source: &str) -> Result<Vec<ProviderId>, PlayerSearchError> {
@@ -355,15 +296,6 @@ fn providers(source: &str) -> Result<Vec<ProviderId>, PlayerSearchError> {
         }
     }
     Ok(providers)
-}
-
-fn format_candidates(candidates: &[SearchCandidate]) -> String {
-    candidates
-        .iter()
-        .enumerate()
-        .map(|(index, candidate)| format!("{}. {}", index + 1, candidate.text))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn transport_state(state: EngineState) -> Option<TransportState> {

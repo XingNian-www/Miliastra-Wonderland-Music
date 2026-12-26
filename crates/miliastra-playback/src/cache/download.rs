@@ -336,6 +336,22 @@ async fn release_entry_after_aborted_download(
     notify.notify_waiters();
 }
 
+// 206 的 Content-Length 只表示本段长度。仅允许明确覆盖整个音频的范围。
+fn full_range_length(response: &reqwest::Response) -> Option<u64> {
+    let range = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let (unit, range) = range.split_once(' ')?;
+    let (end, total) = range.strip_prefix("0-")?.split_once('/')?;
+    let total = total.parse::<u64>().ok()?;
+    (unit.eq_ignore_ascii_case("bytes")
+        && end.parse::<u64>().ok()?.checked_add(1)? == total
+        && response.content_length().is_none_or(|bytes| bytes == total))
+    .then_some(total)
+}
+
 async fn download_to_file(
     inner: &Arc<CacheInner>,
     hash: &str,
@@ -358,7 +374,11 @@ async fn download_to_file(
     }
     // 有明确 Content-Length 时，下载结束必须与之相符，否则视为源站截断：
     // 残缺文件一旦改名 .complete 会被当作完整缓存反复播放失败。
-    let expected_bytes = response.content_length();
+    let expected_bytes = if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        Some(full_range_length(&response).ok_or_else(|| "源站未返回完整音频范围".to_owned())?)
+    } else {
+        response.content_length()
+    };
     if expected_bytes.is_some_and(|bytes| bytes > limits.max_bytes) {
         return Err(format!(
             "源站文件超过单文件缓存上限 {} 字节",

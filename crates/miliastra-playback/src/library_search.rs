@@ -103,6 +103,30 @@ pub fn keyword_match_score(keyword: &str, title: &str, artists: &[String]) -> f6
             .map(|artist| compact(&normalize_match(artist)))
             .filter(|field| !field.is_empty()),
     );
+    // 只在完整歌名的两端识别边界，保留歌名和艺名内部的连字符。
+    // 合作曲可仅指定其中一位歌手，完整署名仍优先。
+    if compact_keyword.contains('-') && !compact_artists.is_empty() {
+        let mut partial = false;
+        for artist in [
+            compact_keyword
+                .strip_prefix(&compact_title)
+                .and_then(|s| s.strip_prefix('-')),
+            compact_keyword
+                .strip_suffix(&compact_title)
+                .and_then(|s| s.strip_suffix('-')),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if artist == compact_artists {
+                return 1.0;
+            }
+            partial |= fields[1..].iter().any(|field| field == artist);
+        }
+        if partial && compact_keyword != compact_title {
+            return 0.6;
+        }
+    }
     let joined_covered =
         !compact_keyword.is_empty() && covers_joined_fields(&compact_keyword, &fields);
     if !all_terms_present && !joined_covered {
@@ -468,6 +492,49 @@ mod tests {
         );
         assert_eq!(keyword_match_score("晴天", "降生", &artists), 0.0);
         assert_eq!(keyword_match_score("降生 纯享版", "", &artists), 0.0);
+    }
+
+    #[test]
+    fn hyphen_separates_complete_title_and_artist_fields_only() {
+        let target = track(ProviderId::Netease, "1", "DummyTitle", "XX Example");
+        let unrelated = track(ProviderId::Netease, "2", "Other", "XX Example");
+        let mut collaboration = track(ProviderId::Netease, "0", "DummyTitle", "OtherArtist");
+        collaboration.metadata.artists.push("XX Example".into());
+        for keyword in [
+            "DummyTitle-XX Example",
+            "xx example - DUMMYTITLE",
+            "DummyTitle－XXExample",
+        ] {
+            assert_eq!(
+                keyword_match_score(keyword, "DummyTitle", &target.metadata.artists),
+                1.0
+            );
+            assert_eq!(
+                keyword_match_score(keyword, "DummyTitle", &collaboration.metadata.artists),
+                0.6
+            );
+            let hits = search_library_tracks(
+                &query(keyword),
+                [unrelated.clone(), collaboration.clone(), target.clone()],
+            );
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0].track_ref, target.track_ref);
+            assert_eq!(hits[1].track_ref, collaboration.track_ref);
+        }
+        assert_eq!(
+            keyword_match_score(
+                "Dummy-Title-XX-Example",
+                "Dummy-Title",
+                &["XX-Example".into()]
+            ),
+            1.0
+        );
+        assert_eq!(keyword_match_score("Dummy-Title", "Dummy Title", &[]), 0.0);
+        assert_eq!(
+            keyword_match_score("XX-Example", "Other", &["XX Example".into()]),
+            0.0
+        );
+        assert_eq!(keyword_match_score("DummyTitle-", "DummyTitle", &[]), 0.0);
     }
 
     #[test]

@@ -446,6 +446,8 @@ impl AudioCache {
         .map_err(|error| CacheError::Io(format!("初始化音频缓存任务失败: {error}")))??;
         let client = reqwest::Client::builder()
             .connect_timeout(config.request_timeout)
+            // 保留平台指定的 Referer，避免重定向时被上一跳带签名的 URL 覆盖。
+            .referer(false)
             .build()
             .map_err(|error| CacheError::Io(format!("构建下载客户端失败: {error}")))?;
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -1306,6 +1308,120 @@ mod tests {
         cache.shutdown().await;
         drop(cache);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    async fn proxy_fixture(
+        redirect: bool,
+        response: &'static str,
+    ) -> (Option<Vec<u8>>, Option<u64>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let origin = tokio::spawn(async move {
+            let mut redirect_pending = redirect;
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                let mut headers = Vec::new();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    headers.push(line.to_ascii_lowercase());
+                }
+                let reply = if !headers
+                    .iter()
+                    .any(|h| h == "referer: https://www.bilibili.com/")
+                    || !headers.iter().any(|h| h == "user-agent: fixture")
+                    || headers.iter().any(|h| h.starts_with("cookie:"))
+                {
+                    "403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+                } else if redirect_pending {
+                    "302 Found\r\nLocation: /media.m4s\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    response
+                };
+                socket
+                    .write_all(format!("HTTP/1.1 {reply}").as_bytes())
+                    .await
+                    .unwrap();
+                if !reply.starts_with("302 ") {
+                    break;
+                }
+                redirect_pending = false;
+            }
+        });
+        let directory =
+            std::env::temp_dir().join(format!("miliastra-cache-http-{}", uuid::Uuid::new_v4()));
+        let cache = AudioCache::spawn(AudioCacheConfig {
+            directory: directory.clone(),
+            metadata_directory: directory.join("index"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let key = SongKey::new("bilibili", "fixture").unwrap();
+        let stream = cache
+            .rewrite(
+                &key,
+                None,
+                None,
+                StreamSource {
+                    url: format!("http://{address}/start?example=placeholder")
+                        .parse()
+                        .unwrap(),
+                    headers: [
+                        ("Referer".into(), "https://www.bilibili.com/".into()),
+                        ("User-Agent".into(), "fixture".into()),
+                    ]
+                    .into(),
+                    expires_at_epoch_ms: None,
+                },
+            )
+            .await;
+        let body = match reqwest::get(stream.url).await {
+            Ok(response) => Some(response.bytes().await.unwrap().to_vec()),
+            Err(_) => None,
+        };
+        tokio::time::timeout(Duration::from_secs(3), origin)
+            .await
+            .unwrap()
+            .unwrap();
+        let size = complete_file_size(&directory, &cache_key_hash(&key));
+        cache.shutdown().await;
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&directory);
+        (body, size)
+    }
+
+    #[tokio::test]
+    async fn cache_redirect_preserves_provider_headers() {
+        let result = proxy_fixture(true, "200 OK\r\nContent-Length: 4\r\n\r\ndata").await;
+        assert_eq!(result, (Some(b"data".to_vec()), Some(4)));
+    }
+
+    #[tokio::test]
+    async fn cache_accepts_full_source_range() {
+        let result = proxy_fixture(
+            false,
+            "206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\n\r\ndata",
+        )
+        .await;
+        assert_eq!(result, (Some(b"data".to_vec()), Some(4)));
+    }
+
+    #[tokio::test]
+    async fn cache_rejects_partial_source_and_forbidden_response() {
+        for reply in [
+            "403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+            "206 Partial Content\r\nContent-Length: 4\r\n\r\ndata",
+            "206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\n\r\ndata",
+            "206 Partial Content\r\nContent-Range: bytes 0-3/8\r\nContent-Length: 4\r\n\r\ndata",
+        ] {
+            assert_eq!(proxy_fixture(false, reply).await, (None, None));
+        }
     }
 
     #[tokio::test]

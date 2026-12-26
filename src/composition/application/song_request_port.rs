@@ -1,9 +1,8 @@
 use super::*;
 
 use crate::features::playback::{PlaybackResult, QueuePushOutcome};
-use crate::features::song_request::{PickedCandidate, SearchCandidate};
 use crate::features::song_request::{
-    SongRequestContext, SongRequestDecision, SongRequestPort, SongSearchFailure,
+    SearchCandidate, SongRequestContext, SongRequestDecision, SongRequestPort, SongSearchFailure,
 };
 
 impl SongRequestPort for AppServicesPort<'_> {
@@ -157,17 +156,6 @@ impl SongRequestPort for AppServicesPort<'_> {
             ),
         }
         Ok(miliastra_playback::search_library_tracks(&query, tracks))
-    }
-
-    fn search_and_pick(
-        &self,
-        keyword: &str,
-        source: &str,
-    ) -> std::result::Result<Option<PickedCandidate>, SongSearchFailure> {
-        self.playback
-            .player_search
-            .search_and_pick(keyword, source)
-            .map_err(song_search_failure)
     }
 
     fn playback_queue(&self) -> Result<Vec<QueueItem>> {

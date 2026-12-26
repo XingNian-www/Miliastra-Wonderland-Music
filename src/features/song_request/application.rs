@@ -4,6 +4,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use miliastra_playback::PlayableTrack;
 
+use super::plain::{PlainSearch, is_playable_candidate, recommendation_score};
 use super::{
     AiCandidatePickResult, AiClient, SongCommand, SongReviewCandidate, SongReviewClient,
     SongReviewDecision, SongSource,
@@ -283,11 +284,11 @@ pub(crate) trait SongRequestPort {
         0.6
     }
 
-    fn search_and_pick(
-        &self,
-        keyword: &str,
-        source: &str,
-    ) -> std::result::Result<Option<PickedCandidate>, SongSearchFailure>;
+    fn search_plain(&self, keyword: &str, source: &str) -> Result<PlainSearch, SongSearchFailure> {
+        PlainSearch::recommend(keyword, source, |query| {
+            self.search_candidates(query, source)
+        })
+    }
 
     fn playback_queue(&self) -> Result<Vec<QueueItem>>;
     fn queue_contains(&self, item: QueueItem) -> Result<bool>;
@@ -1146,7 +1147,7 @@ impl SongRequestExecution<'_> {
             if !self.require_source(source)? {
                 return Ok(None);
             }
-            let picked = match self.port.search_and_pick(&request.keyword, source) {
+            let result = match self.port.search_plain(&request.keyword, source) {
                 Ok(picked) => picked,
                 Err(error) => {
                     self.report_player_search_failure(
@@ -1157,155 +1158,143 @@ impl SongRequestExecution<'_> {
                     return Ok(None);
                 }
             };
-            let had_pick = picked.is_some();
-            let picked = self.allowed_pick(picked)?;
-            if had_pick && picked.is_none() {
-                return Ok(None);
+            return self.confirm_plain(song, source, &request, result, false);
+        }
+        Ok(Some(request))
+    }
+
+    fn confirm_plain(
+        &mut self,
+        song: &SongCommand,
+        source: &str,
+        request: &ResolvedSongRequest,
+        result: PlainSearch,
+        switched: bool,
+    ) -> Result<Option<ResolvedSongRequest>> {
+        let Some(picked) = result.picked else {
+            return self.choose_without_default(
+                song,
+                source,
+                &result,
+                &request.label(),
+                if switched {
+                    "换源后仍无音源"
+                } else {
+                    "平台无对应歌曲音源"
+                },
+            );
+        };
+        let Some(picked) = self.allowed_pick(Some(picked))? else {
+            return Ok(None);
+        };
+        // 本地匹配度严格高于在线结果时才展示本地搜索结果。
+        let local_offer = if !result.direct {
+            self.plain_local_offer_after_online_pick(&request.keyword, &picked, &result.restricted)
+        } else {
+            None
+        };
+        let allow_local = local_offer.is_some();
+        let actions = if self.ai.enabled() && self.ai_command_allowed() {
+            "@确认@跳过@换源@AI@选择"
+        } else {
+            "@确认@跳过@换源@选择"
+        };
+        // 与其它搜索结果共用同一套结构化单行排版（78 显示宽度预算）。
+        let mut messages = vec![decision_track_line(
+            &format!("{}搜索到:", request.label()),
+            &format!(",{actions}"),
+            &picked.candidate,
+        )];
+        if let Some(candidate) = local_offer.as_ref().and_then(|offer| offer.first()) {
+            messages.push(local_library_line(&request.label(), candidate));
+        }
+        let decision = self.prompt_candidate_decision(
+            &messages,
+            &picked.candidate_snapshot,
+            true,
+            self.ai.enabled() && self.ai_command_allowed(),
+            allow_local,
+            !allow_local,
+        )?;
+        let selected = match decision {
+            SongRequestDecision::SelectIndex(index) => {
+                let Some(candidate) = picked.candidate_snapshot.get(index - 1).cloned() else {
+                    log::info!(
+                        "点歌「{}」未执行：玩家选择了第 {} 项，但候选只有 {} 项，序号越界",
+                        request.keyword,
+                        index,
+                        picked.candidate_snapshot.len()
+                    );
+                    return Ok(None);
+                };
+                candidate
             }
-            let Some(picked) = picked else {
-                // 平台没有可播候选时给出本地曲库推荐。这是与在线选歌分开的独立流程，
-                // 超时语义为「跳过」，绝不替用户自动播放本地候选。
-                match self.prompt_without_online_candidate(
-                    &request.label(),
-                    &format!("{}平台无对应歌曲音源", request.label()),
-                    &request.keyword,
-                    self.source_allowed("bilibili"),
-                    true,
-                )? {
-                    NoCandidateOutcome::Local(candidate) => {
+            SongRequestDecision::Confirm | SongRequestDecision::Timeout => picked.candidate,
+            _ => {
+                return match decision {
+                    SongRequestDecision::LocalLibrary if allow_local => {
+                        let Some(offer) = local_offer.as_ref() else {
+                            return Ok(None);
+                        };
+                        let Some(selected) = self.choose_local_library_candidate(offer)? else {
+                            return Ok(None);
+                        };
                         return Ok(Some(ResolvedSongRequest {
-                            keyword: candidate.text.clone(),
-                            source: source.to_string(),
+                            keyword: selected.text.clone(),
+                            source: String::new(),
                             ai_original_text: String::new(),
-                            track: Some(candidate.playable_track()),
+                            track: Some(selected.playable_track()),
                             friend_username: request.friend_username.clone(),
                             requester: request.requester.clone(),
                             console_bypass_dedup: request.console_bypass_dedup,
-                            candidate_snapshot: vec![candidate],
+                            candidate_snapshot: vec![selected],
                         }));
                     }
-                    NoCandidateOutcome::SwitchSource => {
-                        let next_source = alternate_music_source(source);
-                        return self.resolve_and_confirm_song_with_source(song, next_source);
-                    }
-                    NoCandidateOutcome::Ai => return self.resolve_and_confirm_song_ai(song),
-                    NoCandidateOutcome::Skip => {
+                    SongRequestDecision::Skip
+                    | SongRequestDecision::Stopped
+                    | SongRequestDecision::Select
+                    | SongRequestDecision::Cancelled
+                    | SongRequestDecision::LocalLibrary => {
                         log::info!(
-                            "点歌「{}」未执行：没有在线候选，玩家也没有选择本地曲库、AI 点歌或换源",
+                            "点歌「{}」未执行：玩家选择了「{}」",
+                            request.keyword,
+                            decision.log_label()
+                        );
+                        Ok(None)
+                    }
+                    SongRequestDecision::SwitchSource => {
+                        let next_source = alternate_music_source(source);
+                        self.resolve_and_confirm_song_with_source(song, next_source)
+                    }
+                    SongRequestDecision::Ai if self.ai.enabled() && self.ai_command_allowed() => {
+                        self.resolve_and_confirm_song_ai(song)
+                    }
+                    SongRequestDecision::Ai => {
+                        if !self.ai_command_allowed() {
+                            self.require_ai_command()?;
+                        }
+                        log::info!(
+                            "点歌「{}」未执行：AI 点歌当前不可用（未启用或提问者无权限）",
                             request.keyword
                         );
-                        return Ok(None);
+                        Ok(None)
                     }
-                }
-            };
-            // 本地匹配度严格高于在线结果时才展示本地搜索结果。
-            let local_offer = self.plain_local_offer_after_online_pick(&request.keyword, &picked);
-            let allow_local = local_offer.is_some();
-            let actions = if self.ai.enabled() && self.ai_command_allowed() {
-                "@确认@跳过@换源@AI@选择"
-            } else {
-                "@确认@跳过@换源@选择"
-            };
-            // 与其它搜索结果共用同一套结构化单行排版（78 显示宽度预算）。
-            let mut messages = vec![decision_track_line(
-                &format!("{}搜索到:", request.label()),
-                &format!(",{actions}"),
-                &picked.candidate,
-            )];
-            if let Some(candidate) = local_offer.as_ref().and_then(|offer| offer.first()) {
-                messages.push(local_library_line(&request.label(), candidate));
+                    SongRequestDecision::Confirm
+                    | SongRequestDecision::Timeout
+                    | SongRequestDecision::SelectIndex(_) => unreachable!(),
+                };
             }
-            let decision = self.prompt_candidate_decision(
-                &messages,
-                &picked.candidate_snapshot,
-                true,
-                self.ai.enabled() && self.ai_command_allowed(),
-                allow_local,
-                !allow_local,
-            )?;
-            let selected = match decision {
-                SongRequestDecision::SelectIndex(index) => {
-                    let Some(candidate) = picked.candidate_snapshot.get(index - 1).cloned() else {
-                        log::info!(
-                            "点歌「{}」未执行：玩家选择了第 {} 项，但候选只有 {} 项，序号越界",
-                            request.keyword,
-                            index,
-                            picked.candidate_snapshot.len()
-                        );
-                        return Ok(None);
-                    };
-                    candidate
-                }
-                SongRequestDecision::Confirm | SongRequestDecision::Timeout => picked.candidate,
-                _ => {
-                    return match decision {
-                        SongRequestDecision::LocalLibrary if allow_local => {
-                            let Some(offer) = local_offer.as_ref() else {
-                                return Ok(None);
-                            };
-                            let Some(selected) = self.choose_local_library_candidate(offer)? else {
-                                return Ok(None);
-                            };
-                            return Ok(Some(ResolvedSongRequest {
-                                keyword: selected.text.clone(),
-                                source: String::new(),
-                                ai_original_text: String::new(),
-                                track: Some(selected.playable_track()),
-                                friend_username: request.friend_username.clone(),
-                                requester: request.requester.clone(),
-                                console_bypass_dedup: request.console_bypass_dedup,
-                                candidate_snapshot: vec![selected],
-                            }));
-                        }
-                        SongRequestDecision::Skip
-                        | SongRequestDecision::Stopped
-                        | SongRequestDecision::Select
-                        | SongRequestDecision::Cancelled
-                        | SongRequestDecision::LocalLibrary => {
-                            log::info!(
-                                "点歌「{}」未执行：玩家选择了「{}」",
-                                request.keyword,
-                                decision.log_label()
-                            );
-                            Ok(None)
-                        }
-                        SongRequestDecision::SwitchSource => {
-                            let next_source = alternate_music_source(source);
-                            self.resolve_and_confirm_song_with_source(song, next_source)
-                        }
-                        SongRequestDecision::Ai
-                            if self.ai.enabled() && self.ai_command_allowed() =>
-                        {
-                            self.resolve_and_confirm_song_ai(song)
-                        }
-                        SongRequestDecision::Ai => {
-                            if !self.ai_command_allowed() {
-                                self.require_ai_command()?;
-                            }
-                            log::info!(
-                                "点歌「{}」未执行：AI 点歌当前不可用（未启用或提问者无权限）",
-                                request.keyword
-                            );
-                            Ok(None)
-                        }
-                        SongRequestDecision::Confirm
-                        | SongRequestDecision::Timeout
-                        | SongRequestDecision::SelectIndex(_) => unreachable!(),
-                    };
-                }
-            };
-            return Ok(Some(ResolvedSongRequest {
-                keyword: selected.text.clone(),
-                source: source.to_string(),
-                ai_original_text: String::new(),
-                track: Some(selected.playable_track()),
-                friend_username: request.friend_username.clone(),
-                requester: request.requester.clone(),
-                console_bypass_dedup: request.console_bypass_dedup,
-                candidate_snapshot: picked.candidate_snapshot,
-            }));
-        }
-        Ok(Some(request))
+        };
+        Ok(Some(ResolvedSongRequest {
+            keyword: selected.text.clone(),
+            source: source.to_string(),
+            ai_original_text: String::new(),
+            track: Some(selected.playable_track()),
+            friend_username: request.friend_username.clone(),
+            requester: request.requester.clone(),
+            console_bypass_dedup: request.console_bypass_dedup,
+            candidate_snapshot: picked.candidate_snapshot,
+        }))
     }
 
     fn resolve_and_confirm_song_with_source(
@@ -1316,7 +1305,7 @@ impl SongRequestExecution<'_> {
         if !self.require_source(source)? {
             return Ok(None);
         }
-        let picked = match self.port.search_and_pick(&song.keyword, source) {
+        let result = match self.port.search_plain(&song.keyword, source) {
             Ok(picked) => picked,
             Err(error) => {
                 self.report_player_search_failure(
@@ -1327,135 +1316,8 @@ impl SongRequestExecution<'_> {
                 return Ok(None);
             }
         };
-        let had_pick = picked.is_some();
-        let picked = self.allowed_pick(picked)?;
-        if had_pick && picked.is_none() {
-            return Ok(None);
-        }
-        let Some(picked) = picked else {
-            // 换源后仍无音源时同样给出本地曲库推荐；本地推荐是独立流程，
-            // 超时按「跳过」处理，不会自动播放。
-            let label = self.source_display_name(song);
-            match self.prompt_without_online_candidate(
-                &label,
-                &format!("{label}换源后仍无音源"),
-                &song.keyword,
-                self.source_allowed("bilibili"),
-                true,
-            )? {
-                NoCandidateOutcome::Local(candidate) => {
-                    return Ok(Some(ResolvedSongRequest {
-                        keyword: candidate.text.clone(),
-                        source: source.to_string(),
-                        ai_original_text: String::new(),
-                        track: Some(candidate.playable_track()),
-                        candidate_snapshot: vec![candidate],
-                        ..ResolvedSongRequest::base(song, self.source_display_name(song))
-                    }));
-                }
-                NoCandidateOutcome::SwitchSource => {
-                    let next_source = alternate_music_source(source);
-                    return self.resolve_and_confirm_song_with_source(song, next_source);
-                }
-                NoCandidateOutcome::Ai => return self.resolve_and_confirm_song_ai(song),
-                NoCandidateOutcome::Skip => {
-                    log::info!(
-                        "点歌「{}」未执行：换源后仍无候选，玩家也没有继续换源、看本地曲库或转 AI",
-                        song.keyword
-                    );
-                    return Ok(None);
-                }
-            }
-        };
-        // **`@换源` 路径同样只对有权玩家展示 `@AI`**（B09-P1-6）。
-        //
-        // 旧实现只判 `self.ai.enabled()`，与主搜索路径
-        // （`self.ai.enabled() && self.ai_command_allowed()`）不一致：没有 AI 权限
-        // 的玩家在换源候选里看到 `@AI`，点下去落到下面的默认取消分支，
-        // 静默什么也不发生——既没执行也没提示权限不足。
-        let allow_ai = self.ai.enabled() && self.ai_command_allowed();
-        let actions = if allow_ai {
-            "@确认@跳过@换源@AI@选择"
-        } else {
-            "@确认@跳过@换源@选择"
-        };
-        let prompt = decision_track_line(
-            &format!("{}搜索到:", self.source_display_name(song)),
-            &format!(",{actions}"),
-            &picked.candidate,
-        );
-        let decision = self.prompt_candidate_decision(
-            &[prompt],
-            &picked.candidate_snapshot,
-            true,
-            allow_ai,
-            false,
-            true,
-        )?;
-        match decision {
-            SongRequestDecision::Confirm | SongRequestDecision::Timeout => {
-                Ok(Some(ResolvedSongRequest {
-                    keyword: picked.candidate.text.clone(),
-                    source: source.to_string(),
-                    ai_original_text: String::new(),
-                    track: Some(picked.candidate.playable_track()),
-                    candidate_snapshot: picked.candidate_snapshot,
-                    ..ResolvedSongRequest::base(song, self.source_display_name(song))
-                }))
-            }
-            SongRequestDecision::SelectIndex(index) => {
-                let candidate = picked
-                    .candidate_snapshot
-                    .get(index - 1)
-                    .ok_or_else(|| anyhow!("歌曲候选索引超出范围: {index}"))?;
-                Ok(Some(ResolvedSongRequest {
-                    keyword: candidate.text.clone(),
-                    source: source.to_string(),
-                    ai_original_text: String::new(),
-                    track: Some(candidate.playable_track()),
-                    candidate_snapshot: picked.candidate_snapshot,
-                    ..ResolvedSongRequest::base(song, self.source_display_name(song))
-                }))
-            }
-            SongRequestDecision::Skip => {
-                log::info!(
-                    "点歌「{}」未执行：玩家选择了「{}」",
-                    song.keyword,
-                    decision.log_label()
-                );
-                Ok(None)
-            }
-            SongRequestDecision::SwitchSource => {
-                let next_source = alternate_music_source(source);
-                self.resolve_and_confirm_song_with_source(song, next_source)
-            }
-            SongRequestDecision::Ai if self.ai.enabled() && self.ai_command_allowed() => {
-                self.resolve_and_confirm_song_ai(song)
-            }
-            // 玩家没有 AI 权限却点了 `@AI`：与主搜索路径一样**明确拒绝**，
-            // 而不是落进下面的通用取消分支静默返回（B09-P1-6）。
-            SongRequestDecision::Ai => {
-                if !self.ai_command_allowed() {
-                    self.require_ai_command()?;
-                }
-                log::info!(
-                    "点歌「{}」未执行：AI 点歌当前不可用（未启用或无权限）",
-                    song.keyword
-                );
-                Ok(None)
-            }
-            SongRequestDecision::Stopped
-            | SongRequestDecision::Select
-            | SongRequestDecision::Cancelled
-            | SongRequestDecision::LocalLibrary => {
-                log::info!(
-                    "点歌「{}」未执行：玩家选择了「{}」",
-                    song.keyword,
-                    decision.log_label()
-                );
-                Ok(None)
-            }
-        }
+        let request = ResolvedSongRequest::base(song, self.source_display_name(song));
+        self.confirm_plain(song, source, &request, result, true)
     }
 
     fn resolve_and_confirm_song_ai(
@@ -1791,16 +1653,17 @@ impl SongRequestExecution<'_> {
 
     /// 普通点歌拿到在线候选后的本地推荐：用匹配度（字面覆盖程度）比较两边，
     /// 本地最高匹配度严格高于当前显示的候选时才展示本地搜索结果。
-    /// 匹配度由曲库检索的同一套规则给出，与 AI 语义打分无关。
+    /// 在线和本地先看字面命中，再看标题相似度，与 AI 语义打分无关。
     fn plain_local_offer_after_online_pick(
         &mut self,
         keyword: &str,
         picked: &PickedCandidate,
+        restricted: &[miliastra_playback::TrackKey],
     ) -> Option<Vec<SearchCandidate>> {
         if !self.port.local_recommend() {
             return None;
         }
-        let online_score = candidate_match_score(keyword, &picked.candidate);
+        let online_score = recommendation_score(keyword, &picked.candidate);
         let local = match self
             .port
             .search_library_candidates(keyword, self.source_allowed("bilibili"))
@@ -1813,14 +1676,14 @@ impl SongRequestExecution<'_> {
                 return None;
             }
         };
-        let local = self.allowed_candidates(local);
-        if local.is_empty() {
-            return None;
-        }
-        let local_score = local
-            .iter()
-            .map(|candidate| candidate_match_score(keyword, candidate))
-            .fold(0.0_f64, f64::max);
+        let mut local = self.allowed_candidates(local);
+        local.retain(|item| {
+            is_playable_candidate(item) && !restricted.contains(&item.track_ref.key)
+        });
+        local.sort_by(|a, b| {
+            recommendation_score(keyword, b).total_cmp(&recommendation_score(keyword, a))
+        });
+        let local_score = recommendation_score(keyword, local.first()?);
         if local_score <= online_score {
             return None;
         }
@@ -1944,66 +1807,76 @@ impl SongRequestExecution<'_> {
         }
     }
 
-    /// 平台（或换源后）没有可播候选时的统一处理：追加本地推荐行并等待用户决定。
-    /// 本地推荐是独立流程，超时按「跳过」处理，不会自动播放。
-    fn prompt_without_online_candidate(
+    /// 普通点歌与换源共用。没有默认项时，确认和超时都不代表选择第一首。
+    fn choose_without_default(
         &mut self,
+        song: &SongCommand,
+        source: &str,
+        result: &PlainSearch,
         label: &str,
-        message: &str,
-        keyword: &str,
-        allow_bilibili: bool,
-        allow_switch_source: bool,
-    ) -> Result<NoCandidateOutcome> {
-        let offer = self.plain_local_offer(keyword, allow_bilibili);
-        let mut actions = String::new();
-        if allow_switch_source {
-            actions.push_str("@换源");
-        }
+        empty_message: &str,
+    ) -> Result<Option<ResolvedSongRequest>> {
+        let restricted = &result.restricted;
+        let empty = restricted.is_empty();
+        let mut offer = if result.direct {
+            Vec::new()
+        } else {
+            self.plain_local_offer(&song.keyword, self.source_allowed("bilibili"))
+        };
+        offer.retain(|item| {
+            is_playable_candidate(item) && !restricted.contains(&item.track_ref.key)
+        });
         let allow_ai = self.ai.enabled() && self.ai_command_allowed();
-        if allow_ai {
-            actions.push_str("@AI");
-        }
-        // @本地 只出现在下面那条本地推荐里，不在这里重复列出。
-        let mut messages = vec![format!("{message},{actions}")];
-        let allow_local = !offer.is_empty();
+        let actions = if allow_ai { "@换源@AI" } else { "@换源" };
+        let mut messages = vec![if empty {
+            format!("{label}{empty_message},{actions}")
+        } else {
+            format!("{label}搜索到:有结果但当前无可用项,{actions}@跳过")
+        }];
         if let Some(candidate) = offer.first() {
             messages.push(local_library_line(label, candidate));
         }
         let decision = self.port.prompt_and_wait_for_decision_batch(
             &messages,
-            allow_switch_source,
-            allow_ai,
-            allow_local,
             true,
+            allow_ai,
+            !offer.is_empty(),
+            empty,
         )?;
-        match decision {
-            SongRequestDecision::Ai if !allow_ai => {
-                self.require_ai_command()?;
-                Ok(NoCandidateOutcome::Skip)
-            }
+        let selected = match decision {
             SongRequestDecision::LocalLibrary => {
-                match self.choose_local_library_candidate(&offer)? {
-                    Some(candidate) => Ok(NoCandidateOutcome::Local(candidate)),
-                    None => Ok(NoCandidateOutcome::Skip),
-                }
+                let Some(item) = self.choose_local_library_candidate(&offer)? else {
+                    return Ok(None);
+                };
+                item
             }
-            SongRequestDecision::SwitchSource if allow_switch_source => {
-                Ok(NoCandidateOutcome::SwitchSource)
+            SongRequestDecision::SwitchSource => {
+                return self
+                    .resolve_and_confirm_song_with_source(song, alternate_music_source(source));
             }
-            SongRequestDecision::Ai if self.ai.enabled() && allow_ai => Ok(NoCandidateOutcome::Ai),
+            SongRequestDecision::Ai if allow_ai => {
+                return self.resolve_and_confirm_song_ai(song);
+            }
             SongRequestDecision::Ai => {
                 self.require_ai_command()?;
-                Ok(NoCandidateOutcome::Skip)
+                return Ok(None);
             }
             other => {
                 log::info!(
-                    "点歌「{}」未执行：没有在线候选，玩家选择了「{}」，按跳过处理",
-                    keyword,
+                    "点歌未执行：没有默认推荐，玩家选择了「{}」，按跳过处理",
                     other.log_label()
                 );
-                Ok(NoCandidateOutcome::Skip)
+                return Ok(None);
             }
-        }
+        };
+        Ok(Some(ResolvedSongRequest {
+            keyword: selected.text.clone(),
+            source: source.to_owned(),
+            ai_original_text: String::new(),
+            track: Some(selected.playable_track()),
+            candidate_snapshot: vec![selected],
+            ..ResolvedSongRequest::base(song, self.source_display_name(song))
+        }))
     }
 
     fn playback_queue(&self) -> Result<Vec<QueueItem>> {
@@ -2027,15 +1900,6 @@ impl SongRequestExecution<'_> {
     ) -> Result<()> {
         self.port.log_executed(context, final_command)
     }
-}
-
-/// 同一曲目以在线结果的当前可播性和元数据为准，不能用本地 Unknown 覆盖限制。
-/// 平台无可用候选时的处理结果。
-enum NoCandidateOutcome {
-    Local(SearchCandidate),
-    SwitchSource,
-    Ai,
-    Skip,
 }
 
 /// 序号选择窗口的候选数量上限，与 @1～@5 保持一致。
@@ -2067,22 +1931,6 @@ impl SongSearchCandidates {
             local: merge_ai_search_rounds(previous.local, next.local),
         }
     }
-}
-
-/// 关键词与候选元数据的匹配度；与曲库检索共用同一套字面匹配规则。
-fn candidate_match_score(keyword: &str, candidate: &SearchCandidate) -> f64 {
-    miliastra_playback::keyword_match_score(
-        keyword,
-        &candidate.metadata.title,
-        &candidate.metadata.artists,
-    )
-}
-
-fn is_playable_candidate(candidate: &SearchCandidate) -> bool {
-    matches!(
-        candidate.eligibility,
-        CandidateEligibility::Eligible | CandidateEligibility::Unknown
-    )
 }
 
 /// 本地推荐可选项：在线样本足够多（≥5）时只给 1 个本地最高分候选，
@@ -2353,6 +2201,7 @@ fn shortened_review_reason(reason: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod recommendations;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -2643,6 +2492,7 @@ mod tests {
         local_recommend_enabled: Cell<bool>,
         online_error: Cell<bool>,
         fail_search_call: Cell<usize>,
+        rank_plain: bool,
         queue: RefCell<Vec<QueueItem>>,
         queue_limit: Option<usize>,
         status: FakeStatus,
@@ -2677,6 +2527,7 @@ mod tests {
                 local_recommend_enabled: Cell::new(true),
                 online_error: Cell::new(false),
                 fail_search_call: Cell::new(0),
+                rank_plain: false,
                 queue: RefCell::new(Vec::new()),
                 queue_limit: None,
                 status: FakeStatus::Available(Box::new(stopped_status())),
@@ -2816,13 +2667,21 @@ mod tests {
                 .collect())
         }
 
-        fn search_and_pick(
+        fn search_plain(
             &self,
-            _keyword: &str,
+            keyword: &str,
             source: &str,
-        ) -> std::result::Result<Option<PickedCandidate>, SongSearchFailure> {
+        ) -> Result<PlainSearch, SongSearchFailure> {
+            if self.rank_plain {
+                return PlainSearch::recommend(keyword, source, |query| {
+                    self.search_candidates(query, source)
+                });
+            }
             self.search_sources.borrow_mut().push(source.to_string());
-            Ok(self.searches.borrow_mut().pop_front().flatten())
+            Ok(PlainSearch {
+                picked: self.searches.borrow_mut().pop_front().flatten(),
+                ..PlainSearch::default()
+            })
         }
 
         fn playback_queue(&self) -> Result<Vec<QueueItem>> {
